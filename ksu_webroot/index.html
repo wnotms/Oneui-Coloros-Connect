@@ -1,0 +1,792 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Tab S9 · OPPO 跨屏互联管理</title>
+  <link rel="stylesheet" type="text/css" href="/internal/insets.css" />
+  <style>
+    :root {
+      --bg: #f4f6fa;
+      --surface: #ffffff;
+      --surface-alt: #eef2f8;
+      --text: #141821;
+      --muted: #5d677a;
+      --border: rgba(20, 24, 33, 0.08);
+      --accent: #1b6ef3;
+      --accent-soft: rgba(27, 110, 243, 0.12);
+      --ok: #16a34a;
+      --ok-soft: rgba(22, 163, 74, 0.14);
+      --warn: #d97706;
+      --warn-soft: rgba(217, 119, 6, 0.15);
+      --err: #dc2626;
+      --err-soft: rgba(220, 38, 38, 0.14);
+      --radius: 18px;
+      --shadow: 0 2px 10px rgba(15, 23, 42, 0.05);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0e1117;
+        --surface: #171c26;
+        --surface-alt: #202736;
+        --text: #eef2f8;
+        --muted: #98a4b8;
+        --border: rgba(255, 255, 255, 0.08);
+        --accent: #4c8dff;
+        --accent-soft: rgba(76, 141, 255, 0.18);
+        --ok: #22c55e;
+        --ok-soft: rgba(34, 197, 94, 0.18);
+        --warn: #f59e0b;
+        --warn-soft: rgba(245, 158, 11, 0.18);
+        --err: #f87171;
+        --err-soft: rgba(248, 113, 113, 0.18);
+        --shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
+      }
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans CJK SC", sans-serif;
+      font-size: 15px;
+      line-height: 1.45;
+    }
+    .wrap {
+      max-width: 780px;
+      margin: 0 auto;
+      padding: calc(16px + var(--window-inset-top, 0px)) 16px calc(28px + var(--window-inset-bottom, 0px));
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .title-block h1 {
+      margin: 0;
+      font-size: 21px;
+      font-weight: 700;
+      letter-spacing: -0.2px;
+    }
+    .subtitle {
+      margin-top: 3px;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .icon-btn {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      border-radius: 12px;
+      padding: 8px 14px;
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      box-shadow: var(--shadow);
+    }
+    .icon-btn:active { opacity: 0.72; transform: scale(0.98); }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      margin-bottom: 14px;
+      box-shadow: var(--shadow);
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    .card-title {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--muted);
+      letter-spacing: 0.2px;
+    }
+    .status-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+      gap: 10px;
+    }
+    .stat {
+      background: var(--surface-alt);
+      border-radius: 13px;
+      padding: 11px 12px;
+    }
+    .stat-label {
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .stat-val {
+      font-size: 14px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      word-break: break-all;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex: 0 0 8px;
+      background: var(--muted);
+    }
+    .dot.ok { background: var(--ok); }
+    .dot.warn { background: var(--warn); }
+    .dot.err { background: var(--err); }
+    .pill-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      margin-top: 12px;
+    }
+    .pill {
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--surface-alt);
+      color: var(--muted);
+    }
+    .pill.ok { background: var(--ok-soft); color: var(--ok); }
+    .pill.warn { background: var(--warn-soft); color: var(--warn); }
+    .pill.err { background: var(--err-soft); color: var(--err); }
+
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 12px 0;
+      border-top: 1px solid var(--border);
+    }
+    .row:first-of-type { border-top: none; padding-top: 2px; }
+    .row:last-of-type { padding-bottom: 2px; }
+    .row-info { flex: 1; min-width: 0; }
+    .row-title { font-size: 15px; font-weight: 600; }
+    .row-desc { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+
+    .switch {
+      position: relative;
+      display: inline-block;
+      width: 48px;
+      height: 28px;
+      flex: 0 0 48px;
+    }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute;
+      inset: 0;
+      border-radius: 999px;
+      background: rgba(128, 138, 156, 0.35);
+      transition: background 0.15s ease;
+      cursor: pointer;
+    }
+    .slider::before {
+      content: "";
+      position: absolute;
+      width: 22px;
+      height: 22px;
+      left: 3px;
+      top: 3px;
+      border-radius: 50%;
+      background: #ffffff;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+      transition: transform 0.15s ease;
+    }
+    .switch input:checked + .slider { background: var(--accent); }
+    .switch input:checked + .slider::before { transform: translateX(20px); }
+    .switch input:disabled + .slider { opacity: 0.45; cursor: default; }
+
+    .btn-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+    }
+    .btn {
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      border-radius: 13px;
+      padding: 12px 14px;
+      font-size: 14px;
+      font-weight: 600;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .btn.primary {
+      background: var(--accent-soft);
+      border-color: transparent;
+      color: var(--accent);
+    }
+    .btn.danger {
+      background: var(--err-soft);
+      border-color: transparent;
+      color: var(--err);
+    }
+    .btn small {
+      font-size: 11.5px;
+      font-weight: 400;
+      opacity: 0.82;
+    }
+    .btn:active { opacity: 0.72; transform: scale(0.99); }
+    .btn:disabled { opacity: 0.45; pointer-events: none; }
+
+    .diag-bar {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .small-btn {
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 6px 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .small-btn:active { opacity: 0.7; }
+    pre.logbox {
+      margin: 0;
+      padding: 12px;
+      border-radius: 12px;
+      background: var(--surface-alt);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      line-height: 1.45;
+      max-height: 280px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+      display: none;
+    }
+    pre.logbox.open { display: block; }
+    .toast-bar {
+      position: fixed;
+      left: 50%;
+      bottom: calc(20px + var(--window-inset-bottom, 0px));
+      transform: translateX(-50%) translateY(16px);
+      background: #1e293b;
+      color: #f8fafc;
+      padding: 9px 16px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 500;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.18s, transform 0.18s;
+      z-index: 99;
+      max-width: 90vw;
+      text-align: center;
+    }
+    .toast-bar.show { opacity: 0.96; transform: translateX(-50%) translateY(0); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="title-block">
+        <h1>OPPO 跨屏互联管理</h1>
+        <div class="subtitle" id="verText">SM-X710 · 正在读取版本...</div>
+      </div>
+      <button class="icon-btn" id="btnRefresh" type="button">刷新状态</button>
+    </header>
+
+    <section class="card">
+      <div class="card-head">
+        <div class="card-title">运行状态</div>
+      </div>
+      <div class="status-grid">
+        <div class="stat">
+          <div class="stat-label">P2P 高速网桥</div>
+          <div class="stat-val"><span class="dot" id="dotBridge"></span><span id="valBridge">检测中...</span></div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">通信共享网络</div>
+          <div class="stat-val"><span class="dot" id="dotNet"></span><span id="valNet">检测中...</span></div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">LOCAL_MAC_ADDRESS</div>
+          <div class="stat-val"><span class="dot" id="dotMac"></span><span id="valMac">检测中...</span></div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">路由表 250</div>
+          <div class="stat-val"><span class="dot" id="dotRoute"></span><span id="valRoute">检测中...</span></div>
+        </div>
+      </div>
+      <div class="pill-row" id="procPills">
+        <span class="pill">设备快连</span>
+        <span class="pill">跨屏互联</span>
+        <span class="pill">互联服务</span>
+        <span class="pill">分布式服务</span>
+        <span class="pill">OPPO 账号</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div class="card-title">兼容层功能与通知设置</div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <div class="row-title">高清手机投屏（1080p）</div>
+          <div class="row-desc">解锁原厂 1080p 短边高清投屏（像素量约为 720p 的 2.25 倍）；关闭后切回 720p，下次发起投屏生效。</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="swHighResCast" checked />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <div class="row-title">通信共享常驻通知（含实时网速）</div>
+          <div class="row-desc">开启共享网络时在通知栏显示连接通道与上下行网速；关闭后立即隐藏通知，不影响 5G 共享网络。</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="swVpnNotif" checked />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <div class="row-title">应用接力桥接通知</div>
+          <div class="row-desc">将手机推送的应用接力提示转换为通知栏卡片；关闭后不再弹出应用接力通知。</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="swRelayNotif" checked />
+          <span class="slider"></span>
+        </label>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div class="card-title">快捷操作</div>
+      </div>
+      <div class="btn-grid">
+        <button class="btn primary" id="btnOpenHub" type="button">
+          打开跨屏互联
+          <small>原厂互联设置与设备管理</small>
+        </button>
+        <button class="btn" id="btnOpenAccount" type="button">
+          打开 OPPO 账号
+          <small>查看或登录同账号中心</small>
+        </button>
+        <button class="btn" id="btnOpenQr" type="button">
+          打开扫码配对
+          <small>显示原厂二维码连接弹窗</small>
+        </button>
+        <button class="btn" id="btnSysNotif" type="button">
+          系统通知设置
+          <small>管理兼容层通知渠道权限</small>
+        </button>
+        <button class="btn" id="btnRestartBridge" type="button">
+          重启 P2P 网桥
+          <small>重载 tabs9_p2p_bridge</small>
+        </button>
+        <button class="btn danger" id="btnRestartAll" type="button">
+          重启互联服务
+          <small>重置快连 / 互联 / 分布式进程</small>
+        </button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div class="card-title">诊断与日志</div>
+      </div>
+      <div class="diag-bar">
+        <button class="small-btn" id="btnDiagNet" type="button">查看网卡与路由</button>
+        <button class="small-btn" id="btnDiagLog" type="button">查看兼容层日志</button>
+        <button class="small-btn" id="btnCopyLog" type="button">复制输出</button>
+        <button class="small-btn" id="btnHideLog" type="button">收起</button>
+      </div>
+      <pre class="logbox" id="logBox"></pre>
+    </section>
+  </div>
+
+  <div class="toast-bar" id="toastBar"></div>
+
+  <script>
+    (function () {
+      if (window.apatch && !window.ksu) window.ksu = window.apatch;
+      try { window.ksu && window.ksu.enableEdgeToEdge && window.ksu.enableEdgeToEdge(true); } catch (e) {}
+
+      const CACHE_KEY = "tabs9_webui_cache_v2";
+      let cbSeq = 0;
+      let staticInfo = { apkVer: "", macPerm: "" };
+      let refreshing = false;
+      const prefQueues = Object.create(null);
+
+      function exec(cmd) {
+        return new Promise((resolve, reject) => {
+          if (!window.ksu || typeof window.ksu.exec !== "function") {
+            reject(new Error("KernelSU WebUI API unavailable"));
+            return;
+          }
+          const cb = "_tabs9_cb_" + Date.now() + "_" + (cbSeq++);
+          window[cb] = function (errno, stdout, stderr) {
+            delete window[cb];
+            resolve({ errno: errno, stdout: stdout || "", stderr: stderr || "" });
+          };
+          try {
+            window.ksu.exec(cmd, "{}", cb);
+          } catch (err) {
+            delete window[cb];
+            reject(err);
+          }
+        });
+      }
+
+      let toastTimer = null;
+      function toast(msg) {
+        try {
+          if (window.ksu && typeof window.ksu.toast === "function") {
+            window.ksu.toast(msg);
+            return;
+          }
+        } catch (e) {}
+        const el = document.getElementById("toastBar");
+        el.textContent = msg;
+        el.classList.add("show");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.classList.remove("show"), 2000);
+      }
+
+      function $(id) { return document.getElementById(id); }
+
+      function setStat(dotId, valId, level, text) {
+        $(dotId).className = "dot" + (level ? " " + level : "");
+        $(valId).textContent = text;
+      }
+
+      function loadCache() {
+        try {
+          const raw = localStorage.getItem(CACHE_KEY);
+          return raw ? JSON.parse(raw) : null;
+        } catch (e) { return null; }
+      }
+
+      function saveCache(patch) {
+        try {
+          const cur = loadCache() || {};
+          localStorage.setItem(CACHE_KEY, JSON.stringify(Object.assign(cur, patch)));
+        } catch (e) {}
+      }
+
+      function applyVersionAndMac(ksuVer, apkVer, macPerm) {
+        const kv = ksuVer || "?";
+        const av = apkVer || "读取中";
+        $("verText").textContent = "SM-X710 · KSU " + kv + " · 兼容层 " + av;
+        if (macPerm === "1") {
+          setStat("dotMac", "valMac", "ok", "已授权");
+        } else if (macPerm === "0") {
+          setStat("dotMac", "valMac", "err", "未授权");
+        }
+      }
+
+      function applyFastState(s) {
+        if (!s) return;
+        applyVersionAndMac(s.ksuVer, staticInfo.apkVer || s.apkVer, staticInfo.macPerm || s.macPerm);
+
+        if (s.bridgePid && s.vdataUp) {
+          setStat("dotBridge", "valBridge", "ok", "运行中 (PID " + s.bridgePid + ")");
+        } else if (s.bridgePid) {
+          setStat("dotBridge", "valBridge", "warn", "进程在，vdata0 未就绪");
+        } else {
+          setStat("dotBridge", "valBridge", "err", "未运行");
+        }
+
+        if (s.eth9Up) {
+          if (s.p2pGw) {
+            setStat("dotNet", "valNet", "ok", "5G P2P · eth9 (" + s.p2pGw + ")");
+          } else {
+            setStat("dotNet", "valNet", "warn", "蓝牙模式 (eth9)");
+          }
+        } else {
+          setStat("dotNet", "valNet", "", "未开启共享");
+        }
+
+        if (s.route250) {
+          setStat("dotRoute", "valRoute", "ok", s.route250.replace(/^default\s+/, ""));
+        } else {
+          setStat("dotRoute", "valRoute", "", "空闲");
+        }
+
+        const procs = [
+          ["设备快连", s.pidAcc],
+          ["跨屏互联", s.pidPad],
+          ["互联服务", s.pidLnk],
+          ["分布式服务", s.pidNdsf],
+          ["OPPO 账号", s.pidAcct]
+        ];
+        const pills = $("procPills");
+        const frag = document.createDocumentFragment();
+        procs.forEach(([label, pid]) => {
+          const span = document.createElement("span");
+          span.className = "pill " + (pid ? "ok" : "");
+          span.textContent = pid ? (label + " · " + pid) : (label + " · 未运行");
+          frag.appendChild(span);
+        });
+        pills.innerHTML = "";
+        pills.appendChild(frag);
+
+        if (typeof s.highRes === "boolean") $("swHighResCast").checked = s.highRes;
+        if (typeof s.vpnNotif === "boolean") $("swVpnNotif").checked = s.vpnNotif;
+        if (typeof s.relayNotif === "boolean") $("swRelayNotif").checked = s.relayNotif;
+      }
+
+      // Fast probe (~150ms): avoids ART `content call` JVMs & `dumpsys package`.
+      async function probeFast() {
+        const script = [
+          'echo "KSU_VER=$(grep "^version=" /data/adb/modules/tabs9_oplus_bluetooth/module.prop 2>/dev/null | cut -d= -f2)"',
+          'echo "VDATA0=$(cat /sys/class/net/vdata0/flags 2>/dev/null)"',
+          'echo "ETH9=$(cat /sys/class/net/eth9/flags 2>/dev/null)"',
+          'if [ -f /dev/.tabs9_vdata_route/active ]; then read -r gw ifc _ < /dev/.tabs9_vdata_route/active; echo "P2P_GW=$gw $ifc"; else echo "P2P_GW="; fi',
+          'echo "ROUTE250=$(ip -4 route show table 250 2>/dev/null | grep "^default" | head -n1)"',
+          'PREF=/data/user/0/local.tabs9.opluscompat/shared_prefs/appplatform_global.xml',
+          'if [ -f "$PREF" ]; then grep -E "tabs9_(notify_vpn|notify_app_relay|cast_high_res)" "$PREF" 2>/dev/null | while IFS= read -r l; do echo "PREF=$l"; done; fi',
+          'ps -A -o PID,NAME 2>/dev/null | grep -E "tabs9_p2p_bridge|com\\.heytap\\.accessory|com\\.oplus\\.padconnect|com\\.oplus\\.linker|com\\.oplus\\.ndsf|com\\.oplus\\.account" | while read -r p n; do echo "PROC=$n:$p"; done'
+        ].join("; ");
+        const res = await exec(script);
+        const kv = {};
+        const procs = {};
+        const prefs = {};
+        res.stdout.split(/\r?\n/).forEach(line => {
+          if (line.startsWith("PROC=")) {
+            const parts = line.slice(5).split(":");
+            if (parts.length === 2) procs[parts[0].trim()] = parts[1].trim();
+          } else if (line.startsWith("PREF=")) {
+            const m = /name="(tabs9_[a-z_]+)">([^<]*)</.exec(line);
+            if (m) prefs[m[1]] = m[2].trim();
+          } else {
+            const idx = line.indexOf("=");
+            if (idx > 0) kv[line.slice(0, idx)] = line.slice(idx + 1).trim();
+          }
+        });
+
+        const state = {
+          ksuVer: kv.KSU_VER || "?",
+          bridgePid: procs["tabs9_p2p_bridge"] || "",
+          vdataUp: (parseInt(kv.VDATA0 || "0", 16) & 1) === 1,
+          eth9Up: (parseInt(kv.ETH9 || "0", 16) & 1) === 1,
+          p2pGw: (kv.P2P_GW || "").trim(),
+          route250: kv.ROUTE250 || "",
+          pidAcc: procs["com.heytap.accessory"] || "",
+          pidPad: procs["com.oplus.padconnect"] || "",
+          pidLnk: procs["com.oplus.linker"] || "",
+          pidNdsf: procs["com.oplus.ndsf"] || "",
+          pidAcct: procs["com.oplus.account"] || "",
+          highRes: !(prefs.tabs9_cast_high_res === "0" || prefs.tabs9_cast_high_res === "false"),
+          vpnNotif: !(prefs.tabs9_notify_vpn === "0" || prefs.tabs9_notify_vpn === "false"),
+          relayNotif: !(prefs.tabs9_notify_app_relay === "0" || prefs.tabs9_notify_app_relay === "false")
+        };
+        applyFastState(state);
+        saveCache(state);
+        return state;
+      }
+
+      // Runs in parallel so slow `dumpsys package` never blocks initial UI paint.
+      async function probePackageInfo(ksuVer) {
+        const script = [
+          'echo "APK_VER=$(dumpsys package local.tabs9.opluscompat 2>/dev/null | grep "versionName=" | head -n1 | cut -d= -f2)"',
+          'echo "MAC_PERM=$(dumpsys package com.heytap.accessory 2>/dev/null | grep -q "LOCAL_MAC_ADDRESS: granted=true" && echo 1 || echo 0)"'
+        ].join("; ");
+        const res = await exec(script);
+        const kv = {};
+        res.stdout.split(/\r?\n/).forEach(line => {
+          const idx = line.indexOf("=");
+          if (idx > 0) kv[line.slice(0, idx)] = line.slice(idx + 1).trim();
+        });
+        staticInfo.apkVer = kv.APK_VER || "未安装";
+        staticInfo.macPerm = kv.MAC_PERM || "0";
+        const cached = loadCache() || {};
+        applyVersionAndMac(ksuVer || cached.ksuVer, staticInfo.apkVer, staticInfo.macPerm);
+        saveCache({ apkVer: staticInfo.apkVer, macPerm: staticInfo.macPerm });
+      }
+
+      async function refreshStatus(includePkg) {
+        if (refreshing) return;
+        refreshing = true;
+        const btn = $("btnRefresh");
+        btn.disabled = true;
+        btn.textContent = "刷新中...";
+        try {
+          const fastP = probeFast();
+          const pkgP = includePkg ? probePackageInfo() : Promise.resolve();
+          await fastP;
+          await pkgP;
+        } catch (err) {
+          toast("读取状态失败: " + err.message);
+        } finally {
+          refreshing = false;
+          btn.disabled = false;
+          btn.textContent = "刷新状态";
+        }
+      }
+
+      function enqueuePref(key, enabled, onMsg, offMsg, triggerVpnRefresh, cacheField) {
+        const prev = prefQueues[key] || Promise.resolve();
+        const task = prev.then(async () => {
+          const val = enabled ? "1" : "0";
+          let cmd = 'content call --uri content://com.oplus.appplatform.settings --method PUT_global --arg ' + key + ' --extra value:s:' + val;
+          if (triggerVpnRefresh) {
+            cmd += '; am broadcast --user 0 -a local.tabs9.opluscompat.ACTION_VDATA_REFRESH_NOTIF -n local.tabs9.opluscompat/.VirtualDataControlReceiver >/dev/null 2>&1 || true';
+          }
+          const res = await exec(cmd);
+          if (res.errno === 0) {
+            const patch = {};
+            patch[cacheField] = enabled;
+            saveCache(patch);
+            toast(enabled ? onMsg : offMsg);
+          } else {
+            toast("设置失败: " + (res.stderr || res.errno));
+            refreshStatus(false);
+          }
+        });
+        prefQueues[key] = task.catch(() => {});
+        return task;
+      }
+
+      $("swHighResCast").addEventListener("change", (e) => {
+        enqueuePref("tabs9_cast_high_res", e.target.checked,
+          "已开启 1080p 高清投屏（下次投屏生效）",
+          "已切回 720p 投屏（下次投屏生效）", false, "highRes");
+      });
+
+      $("swVpnNotif").addEventListener("change", (e) => {
+        enqueuePref("tabs9_notify_vpn", e.target.checked,
+          "已开启通知", "已关闭通知", true, "vpnNotif");
+      });
+
+      $("swRelayNotif").addEventListener("change", (e) => {
+        enqueuePref("tabs9_notify_app_relay", e.target.checked,
+          "已开启通知", "已关闭通知", false, "relayNotif");
+      });
+
+      $("btnRefresh").addEventListener("click", () => refreshStatus(true));
+
+      $("btnOpenHub").addEventListener("click", async () => {
+        const res = await exec('am start --user 0 -n com.oplus.padconnect/.ui.ConnectPadSettingsActivity');
+        if (res.errno !== 0) toast("打开失败: " + res.stderr);
+      });
+
+      $("btnOpenAccount").addEventListener("click", async () => {
+        const res = await exec('am start --user 0 -n local.tabs9.opluscompat/.AccountEntryActivity');
+        if (res.errno !== 0) toast("打开失败: " + res.stderr);
+      });
+
+      $("btnOpenQr").addEventListener("click", async () => {
+        const res = await exec('am start --user 0 -a com.oplus.padconnect.action.SHOW_OLD_CONNECT_DIALOG -n com.oplus.padconnect/.cast.ui.DeviceConnectActivity');
+        if (res.errno !== 0) toast("打开失败: " + res.stderr);
+      });
+
+      $("btnSysNotif").addEventListener("click", async () => {
+        const res = await exec('am start --user 0 -a android.settings.APP_NOTIFICATION_SETTINGS --es android.provider.extra.APP_PACKAGE local.tabs9.opluscompat');
+        if (res.errno !== 0) toast("打开失败: " + res.stderr);
+      });
+
+      $("btnRestartBridge").addEventListener("click", async () => {
+        const btn = $("btnRestartBridge");
+        btn.disabled = true;
+        try {
+          await exec('/data/adb/modules/tabs9_oplus_bluetooth/p2p_route.sh restart_bridge; sleep 0.6');
+          toast("已重启 P2P 网桥");
+          await refreshStatus(false);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      $("btnRestartAll").addEventListener("click", async () => {
+        const btn = $("btnRestartAll");
+        btn.disabled = true;
+        try {
+          await exec('am force-stop com.heytap.accessory; am force-stop com.oplus.padconnect; am force-stop com.oplus.linker; am force-stop com.oplus.ndsf; sleep 0.6; am start-foreground-service --user 0 -n com.heytap.accessory/com.oplus.pantaconnect.datatrans.platform.services.FrameworkService >/dev/null 2>&1 || true');
+          toast("已重启互联服务");
+          setTimeout(() => refreshStatus(false), 1200);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      function showOutput(text) {
+        const box = $("logBox");
+        box.textContent = text || "(无输出)";
+        box.classList.add("open");
+      }
+
+      $("btnDiagNet").addEventListener("click", async () => {
+        showOutput("正在查询网卡与路由...");
+        const cmd = [
+          'echo "=== eth9 / vdata0 / p2p ==="',
+          'ip -4 addr show dev eth9 2>&1',
+          'ip -4 addr show dev vdata0 2>&1',
+          'ip -4 addr show 2>/dev/null | grep -A2 "p2p-" || echo "(无 p2p 接口)"',
+          'echo "=== p2p_gw ==="',
+          'if [ -f /dev/.tabs9_vdata_route/active ]; then read -r gw ifc < /dev/.tabs9_vdata_route/active; echo "gw=$gw iface=$ifc"; else echo "(无状态文件)"; fi',
+          'echo "=== ip rule (250) ==="',
+          'ip rule show 2>/dev/null | grep -E "12505|12510|lookup 250" || echo "(无策略路由)"',
+          'echo "=== ip route table 250 ==="',
+          'ip route show table 250 2>/dev/null || echo "(空)"'
+        ].join("; ");
+        const res = await exec(cmd);
+        showOutput((res.stdout || "") + (res.stderr ? "\n" + res.stderr : ""));
+      });
+
+      $("btnDiagLog").addEventListener("click", async () => {
+        showOutput("正在读取最近日志...");
+        const res = await exec('logcat -d -v time -t 300 | grep -E "TabS9Oplus|TabS9VComm|TabS9VData" | tail -n 60');
+        showOutput(res.stdout || "(暂无兼容层日志)");
+      });
+
+      $("btnCopyLog").addEventListener("click", async () => {
+        const text = $("logBox").textContent;
+        if (!text) { toast("暂无可复制内容"); return; }
+        try {
+          await navigator.clipboard.writeText(text);
+          toast("已复制到剪贴板");
+        } catch (e) {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+          toast("已复制到剪贴板");
+        }
+      });
+
+      $("btnHideLog").addEventListener("click", () => {
+        $("logBox").classList.remove("open");
+      });
+
+      // 0ms instant first paint from cache, then live parallel refresh (~150ms).
+      const cached = loadCache();
+      if (cached) {
+        staticInfo.apkVer = cached.apkVer || "";
+        staticInfo.macPerm = cached.macPerm || "";
+        applyFastState(cached);
+      }
+      refreshStatus(true);
+    })();
+  </script>
+</body>
+</html>

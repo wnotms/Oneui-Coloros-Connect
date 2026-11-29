@@ -1,0 +1,108 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="local.tabs9.opluscompat" android:versionCode="10100" android:versionName="1.1.0">
+    <uses-sdk android:minSdkVersion="35" android:targetSdkVersion="35"/>
+    <permission android:name="oplus.permission.OPLUS_COMPONENT_SAFE"
+        android:protectionLevel="signature|knownSigner" android:knownCerts="@array/coloros_signer"/>
+    <permission android:name="com.oplus.permission.safe.CONNECTIVITY"
+        android:protectionLevel="signature|knownSigner" android:knownCerts="@array/coloros_signer"/>
+    <permission android:name="com.oplus.permission.safe.SECURITY"
+        android:protectionLevel="signature|knownSigner" android:knownCerts="@array/coloros_signer"/>
+    <uses-permission android:name="com.oplus.permission.safe.CONNECTIVITY"/>
+    <uses-permission android:name="com.oplus.permission.safe.SECURITY"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+    <permission android:name="local.tabs9.opluscompat.permission.BRIDGE_STATUS" android:protectionLevel="signature"/>
+    <uses-permission android:name="local.tabs9.opluscompat.permission.BRIDGE_STATUS"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <queries>
+        <package android:name="com.oplus.padconnect"/>
+        <package android:name="com.oplus.linker"/>
+        <package android:name="com.heytap.accessory"/>
+        <package android:name="com.oplus.ndsf"/>
+        <package android:name="com.oplus.account"/>
+    </queries>
+    <application android:label="Tab S9 · OPPO 设备互联兼容层"
+        android:icon="@drawable/ic_launcher"
+        android:description="@string/description" android:allowBackup="false"
+        android:extractNativeLibs="true">
+        <activity android:name=".ConnectEntryActivity"
+            android:label="@string/entry_label"
+            android:exported="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:noHistory="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+            </intent-filter>
+        </activity>
+        <activity android:name=".AccountEntryActivity"
+            android:label="@string/account_entry_label"
+            android:icon="@drawable/ic_account_launcher"
+            android:exported="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:noHistory="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <activity android:name=".MirrorCollapseActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.NoDisplay"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:noHistory="true"/>
+        <activity android:name=".VirtualDataPermissionActivity"
+            android:exported="true"
+            android:permission="com.oplus.permission.safe.CONNECTIVITY"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"/>
+        <service android:name=".VirtualDataEthService"
+            android:permission="com.oplus.permission.safe.CONNECTIVITY"
+            android:foregroundServiceType="connectedDevice"
+            android:exported="true"/>
+        <service android:name=".CommShareTileService"
+            android:label="@string/comm_share_tile_label"
+            android:icon="@drawable/ic_tile_comm_share"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE"/>
+            </intent-filter>
+            <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="true"/>
+        </service>
+        <service android:name=".ScreenMirrorTileService"
+            android:label="@string/screen_mirror_tile_label"
+            android:icon="@drawable/ic_tile_screen_mirror"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE"/>
+            </intent-filter>
+            <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="true"/>
+        </service>
+        <receiver android:name=".VirtualDataControlReceiver"
+            android:permission="com.oplus.permission.safe.CONNECTIVITY"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="local.tabs9.opluscompat.ACTION_VDATA_START"/>
+                <action android:name="local.tabs9.opluscompat.ACTION_VDATA_STOP"/>
+                <action android:name="local.tabs9.opluscompat.ACTION_VDATA_P2P_GW"/>
+                <action android:name="local.tabs9.opluscompat.ACTION_VDATA_REFRESH_NOTIF"/>
+                <action android:name="local.tabs9.opluscompat.ACTION_VCOMM_STATE"/>
+                <action android:name="local.tabs9.opluscompat.ACTION_MIRROR_STATE"/>
+            </intent-filter>
+        </receiver>
+        <provider android:name=".AppPlatformSettingsProvider"
+            android:authorities="com.oplus.appplatform.settings"
+            android:exported="true"/>
+    </application>
+</manifest>

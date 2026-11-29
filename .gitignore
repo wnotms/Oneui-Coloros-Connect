@@ -1,0 +1,29 @@
+# Private signing keys
+.local-signing.p12
+*.p12
+*.jks
+*.keystore
+
+# Proprietary OEM firmware dumps, extracted APKs, ODMF binaries, and jadx trees
+donor/
+
+# Build artifacts and compiled binaries
+dist/
+native/tabs9_p2p_bridge
+*.apk
+*.zip
+*.dex
+*.class
+*.o
+*.so
+
+# Local diagnostic dumps, tool caches, and OS junk
+diagnostics/
+null/
+PowerShell*/
+__pycache__/
+*.py[cod]
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
