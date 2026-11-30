@@ -1,4 +1,4 @@
-# OneUI - ColorOS Connect (`v1.1.1`)
+# OneUI - ColorOS Connect (`v1.2.0`)
 
 将 OPPO / 一加原厂平板跨屏互联生态移植到 **Samsung Galaxy Tab S9 Wi-Fi（`SM-X710`）**（One UI 7 / Android 15，需 KernelSU 与 LSPosed）。
 

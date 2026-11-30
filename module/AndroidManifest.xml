@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="local.tabs9.opluscompat" android:versionCode="10101" android:versionName="1.1.1">
+    package="local.tabs9.opluscompat" android:versionCode="10200" android:versionName="1.2.0">
     <uses-sdk android:minSdkVersion="35" android:targetSdkVersion="35"/>
     <permission android:name="oplus.permission.OPLUS_COMPONENT_SAFE"
         android:protectionLevel="signature|knownSigner" android:knownCerts="@array/coloros_signer"/>
@@ -13,9 +13,6 @@
     <permission android:name="local.tabs9.opluscompat.permission.BRIDGE_STATUS" android:protectionLevel="signature"/>
     <uses-permission android:name="local.tabs9.opluscompat.permission.BRIDGE_STATUS"/>
     <uses-permission android:name="android.permission.INTERNET"/>
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <queries>
         <package android:name="com.oplus.padconnect"/>
         <package android:name="com.oplus.linker"/>
@@ -67,7 +64,6 @@
             android:excludeFromRecents="true"/>
         <service android:name=".VirtualDataEthService"
             android:permission="com.oplus.permission.safe.CONNECTIVITY"
-            android:foregroundServiceType="connectedDevice"
             android:exported="true"/>
         <service android:name=".CommShareTileService"
             android:label="@string/comm_share_tile_label"
@@ -96,7 +92,6 @@
                 <action android:name="local.tabs9.opluscompat.ACTION_VDATA_START"/>
                 <action android:name="local.tabs9.opluscompat.ACTION_VDATA_STOP"/>
                 <action android:name="local.tabs9.opluscompat.ACTION_VDATA_P2P_GW"/>
-                <action android:name="local.tabs9.opluscompat.ACTION_VDATA_REFRESH_NOTIF"/>
                 <action android:name="local.tabs9.opluscompat.ACTION_VCOMM_STATE"/>
                 <action android:name="local.tabs9.opluscompat.ACTION_MIRROR_STATE"/>
             </intent-filter>

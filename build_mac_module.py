@@ -64,7 +64,7 @@ for filename, pkg, vc, digest in OEM_USER_APKS:
     else:
         install_commands.append(command + f' || abort "Required {pkg} v{vc} installation failed"')
 compat_digest = hashlib.sha256(args.compat_apk.read_bytes()).hexdigest()
-install_commands.append(f'install_user0_apk TabS9-OplusCompat.apk local.tabs9.opluscompat 10101 {compat_digest}'
+install_commands.append(f'install_user0_apk TabS9-OplusCompat.apk local.tabs9.opluscompat 10200 {compat_digest}'
                         ' || abort "Required Tab S9 compat APK installation failed"')
 customize = (ROOT / "native" / "customize.sh").read_text(encoding="utf-8")
 customize = customize.replace("@INSTALL_PACKAGES@", "\n".join(install_commands))
@@ -72,8 +72,8 @@ customize = customize.replace("@INSTALL_PACKAGES@", "\n".join(install_commands))
 with ZipFile(path, "w", compression=ZIP_DEFLATED) as module:
     module.writestr("module.prop", """id=tabs9_oplus_bluetooth
 name=Tab S9 OPPO Bluetooth
-version=1.1.1
-versionCode=10101
+version=1.2.0
+versionCode=10200
 author=Local Tab S9 Development
 description=All-in-one Tab S9 OPPO interconnectivity KSU module: mounts AccessoryFramework with LOCAL_MAC_ADDRESS, installs OPPO OEM APKs + TabS9-OplusCompat strictly into user 0, exempts interconnectivity/account packages from Android 15 background blocking, runs the zero-polling vdata0 <-> Wi-Fi P2P L3 bridge, and provides a fast KernelSU WebUI dashboard on SM-X710.
 """)

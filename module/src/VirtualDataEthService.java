@@ -1,15 +1,11 @@
 package local.tabs9.opluscompat;
 
-import android.app.Notification;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
 import android.app.Service;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothSocket;
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.ServiceInfo;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Binder;
@@ -36,25 +32,21 @@ import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.Arrays;
-import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Bound + started service managing the native Ethernet (eth9) Communication Sharing session
- * through the KernelSU tabs9_p2p_bridge daemon. Because VirtualCommBridge inside
- * com.oplus.padconnect binds this service with BIND_AUTO_CREATE while sharing is enabled,
- * Android 15 ActivityManager will never stop it for app-idle even when notifications are muted.
+ * through the KernelSU tabs9_p2p_bridge daemon. VirtualCommBridge inside com.oplus.padconnect
+ * binds this service with BIND_AUTO_CREATE while sharing is enabled so it runs silently without
+ * any persistent notification or periodic speed-meter wakeups.
  */
 public final class VirtualDataEthService extends Service {
     private static final String TAG = "TabS9VDataEth";
     static final String ACTION_START = "local.tabs9.opluscompat.ACTION_VDATA_START";
     static final String ACTION_STOP = "local.tabs9.opluscompat.ACTION_VDATA_STOP";
     static final String ACTION_SET_P2P_GW = "local.tabs9.opluscompat.ACTION_VDATA_P2P_GW";
-    static final String ACTION_REFRESH_NOTIF = "local.tabs9.opluscompat.ACTION_VDATA_REFRESH_NOTIF";
     static final String ACTION_BRIDGE_FAILED = "local.tabs9.opluscompat.ACTION_BRIDGE_FAILED";
     static final String EXTRA_REQUEST_ID = "bridge_request_id";
     static final String EXTRA_BT_ADDR = "bt_addr";
@@ -62,31 +54,18 @@ public final class VirtualDataEthService extends Service {
     static final String EXTRA_MTU = "mtu";
     static final String EXTRA_P2P_GW = "p2p_gw";
     static final String EXTRA_P2P_IFACE = "p2p_iface";
-    static final String EXTRA_STARTED_FOREGROUND = "started_foreground";
 
     private static final UUID BT_NET_UUID = UUID.fromString("3DFE74AD-B327-C50D-C9D4-39D158639FD2");
     private static final int DEFAULT_MTU = 1400;
     private static final int P2P_BRIDGE_PORT = 19949;
-    private static final String CHANNEL_ID = "tabs9_vdata_vpn";
-    private static final int NOTIFY_ID = 0x564454;
 
     private static final int ETH_MSG_BT_PKT = 0x01;
     private static final int ETH_MSG_SET_P2P = 0x02;
     private static final int ETH_MSG_CLEAR_P2P = 0x03;
-    private static final int ETH_MSG_STATS = 0x04;
     private static final byte[] DEFAULT_DNS1 = new byte[]{(byte) 223, 5, 5, 5};
     private static final byte[] DEFAULT_DNS2 = new byte[]{(byte) 223, 6, 6, 6};
 
     private static final long[] RETRY_BACKOFF_MS = {1500L, 3000L, 6000L, 12000L, 20000L};
-    private static final long SPEED_TICK_ACTIVE_MS = 2000L;
-    private static final long SPEED_TICK_IDLE_MS = 5000L;
-
-    // "\u901a\u4fe1\u5171\u4eab\u7f51\u7edc" = Communication Sharing Network
-    private static final String LABEL_TITLE = "\u901a\u4fe1\u5171\u4eab\u7f51\u7edc";
-    // "\u6b63\u5728\u901a\u8fc7\u84dd\u7259\u4f7f\u7528\u624b\u673a\u79fb\u52a8\u7f51\u7edc"
-    private static final String LABEL_RUNNING_BT = "\u6b63\u5728\u901a\u8fc7\u84dd\u7259\u4f7f\u7528\u624b\u673a\u79fb\u52a8\u7f51\u7edc";
-    // "\u6b63\u5728\u901a\u8fc7\u9ad8\u901f Wi-Fi P2P \u4f7f\u7528\u624b\u673a 5G \u7f51\u7edc"
-    private static final String LABEL_RUNNING_P2P = "\u6b63\u5728\u901a\u8fc7\u9ad8\u901f Wi-Fi P2P \u4f7f\u7528\u624b\u673a 5G \u7f51\u7edc";
 
     private interface PacketSink {
         void writeIpv4(byte[] packet, int len) throws IOException;
@@ -132,11 +111,7 @@ public final class VirtualDataEthService extends Service {
     }
 
     private final IBinder localBinder = new Binder();
-    private final Object notifLock = new Object();
     private final SecureRandom secureRandom = new SecureRandom();
-    private final AtomicLong totalRxBytes = new AtomicLong();
-    private final AtomicLong totalTxBytes = new AtomicLong();
-    private final AtomicBoolean channelCreated = new AtomicBoolean();
     private final ExecutorService ctlExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "TabS9-VData-EthCtl");
         t.setDaemon(true);
@@ -144,13 +119,9 @@ public final class VirtualDataEthService extends Service {
     });
 
     private static volatile boolean sRunning;
-    private volatile boolean running;
-    private volatile boolean notifEnabled = true;
-    private volatile boolean foregroundActive;
     private volatile boolean p2pHighSpeedActive;
     private volatile EthSession session;
     private P2pTarget pendingP2p;
-    private volatile Thread speedThread;
 
     static boolean isServiceRunning() {
         return sRunning;
@@ -162,25 +133,10 @@ public final class VirtualDataEthService extends Service {
         svc.putExtra(EXTRA_BT_ADDR, btAddr);
         svc.putExtra(EXTRA_DNS, dnsList);
         svc.putExtra(EXTRA_MTU, mtu);
-        if (CompatPrefs.isDataNotificationEnabled(context)) {
-            svc.putExtra(EXTRA_STARTED_FOREGROUND, true);
-            try {
-                context.startForegroundService(svc);
-            } catch (Throwable error) {
-                Log.w(TAG, "Could not start foreground VirtualDataEthService", error);
-            }
-        } else {
-            svc.putExtra(EXTRA_STARTED_FOREGROUND, false);
-            try {
-                context.startService(svc);
-            } catch (Throwable error) {
-                svc.putExtra(EXTRA_STARTED_FOREGROUND, true);
-                try {
-                    context.startForegroundService(svc);
-                } catch (Throwable fallbackError) {
-                    Log.w(TAG, "Could not start silent VirtualDataEthService", fallbackError);
-                }
-            }
+        try {
+            context.startService(svc);
+        } catch (Throwable error) {
+            Log.w(TAG, "Could not start VirtualDataEthService", error);
         }
     }
 
@@ -201,7 +157,6 @@ public final class VirtualDataEthService extends Service {
         if (intent == null || ACTION_STOP.equals(intent.getAction())) {
             Log.i(TAG, "Stopping VirtualDataEthService");
             stopSession();
-            hideForegroundNotification();
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -213,42 +168,15 @@ public final class VirtualDataEthService extends Service {
                     intent.getStringExtra(EXTRA_REQUEST_ID));
             return START_NOT_STICKY;
         }
-        if (ACTION_REFRESH_NOTIF.equals(intent.getAction())) {
-            if (!running) {
-                stopSelf();
-                return START_NOT_STICKY;
-            }
-            notifEnabled = CompatPrefs.isDataNotificationEnabled(this);
-            if (notifEnabled) {
-                showOrUpdateNotification(transportLabel(), true);
-                ensureSpeedMeterStarted();
-            } else {
-                stopSpeedMeter();
-                hideForegroundNotification();
-            }
-            return START_NOT_STICKY;
-        }
 
         String btAddr = intent.getStringExtra(EXTRA_BT_ADDR);
         String[] dnsList = intent.getStringArrayExtra(EXTRA_DNS);
         int mtu = intent.getIntExtra(EXTRA_MTU, DEFAULT_MTU);
         if (mtu < 1200 || mtu > DEFAULT_MTU) mtu = DEFAULT_MTU;
-        boolean startedFgs = intent.getBooleanExtra(EXTRA_STARTED_FOREGROUND, false);
         if (TextUtils.isEmpty(btAddr)) {
             Log.w(TAG, "START missing bt_addr");
-            if (startedFgs) {
-                showOrUpdateNotification(transportLabel(), true);
-                hideForegroundNotification();
-            }
             stopSelf();
             return START_NOT_STICKY;
-        }
-        notifEnabled = CompatPrefs.isDataNotificationEnabled(this);
-        if (notifEnabled) {
-            showOrUpdateNotification(transportLabel(), true);
-        } else if (startedFgs) {
-            showOrUpdateNotification(transportLabel(), true);
-            hideForegroundNotification();
         }
         startSession(btAddr, dnsList, mtu);
         return START_NOT_STICKY;
@@ -258,7 +186,6 @@ public final class VirtualDataEthService extends Service {
     public void onDestroy() {
         Log.i(TAG, "VirtualDataEthService.onDestroy");
         stopSession();
-        hideForegroundNotification();
         CommShareTileService.notifyServiceStateChanged(this);
         ctlExecutor.shutdownNow();
         super.onDestroy();
@@ -279,14 +206,11 @@ public final class VirtualDataEthService extends Service {
             pendingP2p = requested;
         }
         session = current;
-        running = sRunning = true;
-        totalRxBytes.set(0L);
-        totalTxBytes.set(0L);
+        sRunning = true;
         current.ethThread = new Thread(() -> runEthSessionLoop(current), "TabS9-VData-Eth");
         current.btThread = new Thread(() -> runBluetoothLoop(current), "TabS9-VData-BT");
         current.ethThread.start();
         current.btThread.start();
-        if (notifEnabled) ensureSpeedMeterStarted();
         Log.i(TAG, "Started native Ethernet (eth9) session peer=" + btAddr + " mtu=" + current.mtu);
     }
 
@@ -294,9 +218,8 @@ public final class VirtualDataEthService extends Service {
         EthSession previous = session;
         session = null;
         pendingP2p = null;
-        running = sRunning = false;
+        sRunning = false;
         p2pHighSpeedActive = false;
-        stopSpeedMeter();
         if (previous == null) return;
         previous.ready = false;
         previous.out = null;
@@ -423,7 +346,6 @@ public final class VirtualDataEthService extends Service {
                                     synchronized (this) {
                                         if (current.btSink == sink) {
                                             current.btSink = null;
-                                            updateTransportNotification();
                                             CompatSupport.closeQuietly(current.bluetooth);
                                         }
                                     }
@@ -449,17 +371,11 @@ public final class VirtualDataEthService extends Service {
                                 current.p2pTarget = null;
                             }
                             dispatchP2pCommand(current);
-                            updateTransportNotification();
                             notifyAll();
                         }
                         if (failedId != null) {
                             sendBridgeFailedBroadcast(failedId);
                         }
-                    } else if (type == ETH_MSG_STATS && len == 16) {
-                        long rx = readBigEndianLong(packet, 0);
-                        long tx = readBigEndianLong(packet, 8);
-                        totalRxBytes.set(rx);
-                        totalTxBytes.set(tx);
                     }
                 }
             } catch (IOException | RuntimeException error) {
@@ -478,7 +394,6 @@ public final class VirtualDataEthService extends Service {
                         current.btSink = null;
                         CompatSupport.closeQuietly(current.bluetooth);
                         current.bluetooth = null;
-                        updateTransportNotification();
                         notifyAll();
                     }
                 }
@@ -527,7 +442,6 @@ public final class VirtualDataEthService extends Service {
                     synchronized (this) {
                         if (session != current || !current.ready || p2pHighSpeedActive || current.bluetooth != sock) continue;
                         current.btSink = sink;
-                        updateTransportNotification();
                         failures = 0;
                     }
                     final PacketSink published = sink;
@@ -540,7 +454,6 @@ public final class VirtualDataEthService extends Service {
                     synchronized (this) {
                         if (sink != null && current.btSink == sink) {
                             current.btSink = null;
-                            if (session == current) updateTransportNotification();
                         }
                         if (current.bluetooth == sock) current.bluetooth = null;
                     }
@@ -642,131 +555,12 @@ public final class VirtualDataEthService extends Service {
         writer.println("TABS9_TRANSPORT=" + transportState());
     }
 
-    private String transportLabel() {
-        switch (transportState()) {
-            case "p2p": return LABEL_RUNNING_P2P;
-            case "bluetooth": return LABEL_RUNNING_BT;
-            case "unavailable": return "共享数据通道暂不可用，正在重连";
-            default: return "正在建立共享数据通道";
-        }
-    }
-
-    private void updateTransportNotification() {
-        if (running && notifEnabled) showOrUpdateNotification(transportLabel(), false);
-    }
-
     private void sendBridgeFailedBroadcast(String requestId) {
         if (TextUtils.isEmpty(requestId)) return;
         Intent failure = new Intent(ACTION_BRIDGE_FAILED)
                 .setPackage("com.oplus.padconnect")
                 .putExtra(EXTRA_REQUEST_ID, requestId);
         sendBroadcast(failure);
-    }
-
-    private void showOrUpdateNotification(String text, boolean forceForeground) {
-        synchronized (notifLock) {
-            try {
-                NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-                if (nm != null && channelCreated.compareAndSet(false, true)) {
-                    NotificationChannel ch = new NotificationChannel(
-                            CHANNEL_ID, LABEL_TITLE, NotificationManager.IMPORTANCE_LOW);
-                    nm.createNotificationChannel(ch);
-                }
-                Notification n = new Notification.Builder(this, CHANNEL_ID)
-                        .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-                        .setContentTitle(LABEL_TITLE)
-                        .setContentText(text)
-                        .setOnlyAlertOnce(true)
-                        .setOngoing(true)
-                        .build();
-                if (forceForeground || !foregroundActive) {
-                    startForeground(NOTIFY_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
-                    foregroundActive = true;
-                } else if (nm != null) {
-                    nm.notify(NOTIFY_ID, n);
-                }
-            } catch (Throwable error) {
-                Log.w(TAG, "Could not update foreground notification", error);
-            }
-        }
-    }
-
-    private void hideForegroundNotification() {
-        synchronized (notifLock) {
-            foregroundActive = false;
-            try {
-                stopForeground(STOP_FOREGROUND_REMOVE);
-            } catch (Throwable error) {
-                Log.w(TAG, "Could not stop foreground notification", error);
-            }
-            try {
-                NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-                if (nm != null) nm.cancel(NOTIFY_ID);
-            } catch (Throwable ignored) {}
-        }
-    }
-
-    private void ensureSpeedMeterStarted() {
-        synchronized (notifLock) {
-            if (!running || !notifEnabled) return;
-            if (speedThread != null && speedThread.isAlive()) return;
-            Thread st = new Thread(this::runSpeedMeterLoop, "TabS9-VData-Speed");
-            st.setDaemon(true);
-            speedThread = st;
-            st.start();
-        }
-    }
-
-    private void stopSpeedMeter() {
-        synchronized (notifLock) {
-            if (speedThread != null) {
-                speedThread.interrupt();
-                speedThread = null;
-            }
-        }
-    }
-
-    private void runSpeedMeterLoop() {
-        long lastRx = totalRxBytes.get();
-        long lastTx = totalTxBytes.get();
-        long lastElapsed = SystemClock.elapsedRealtime();
-        String lastText = "";
-        int idleTicks = 0;
-        while (running && notifEnabled) {
-            long sleepMs = idleTicks >= 2 ? SPEED_TICK_IDLE_MS : SPEED_TICK_ACTIVE_MS;
-            try {
-                Thread.sleep(sleepMs);
-            } catch (InterruptedException ignored) {
-                break;
-            }
-            if (!running || !notifEnabled) break;
-            EthSession current = session;
-            if (current != null && current.ready) {
-                try {
-                    sendEthFrame(current, ETH_MSG_STATS, null, 0, 0);
-                } catch (IOException ignored) {}
-            }
-            long now = SystemClock.elapsedRealtime();
-            long dt = Math.max(500L, now - lastElapsed);
-            long curRx = totalRxBytes.get();
-            long curTx = totalTxBytes.get();
-            long rxBps = Math.max(0L, ((curRx - lastRx) * 1000L) / dt);
-            long txBps = Math.max(0L, ((curTx - lastTx) * 1000L) / dt);
-            lastRx = curRx;
-            lastTx = curTx;
-            lastElapsed = now;
-            if (rxBps == 0 && txBps == 0) {
-                if (idleTicks < 10) idleTicks++;
-            } else {
-                idleTicks = 0;
-            }
-            String base = transportLabel();
-            String text = base + " \u00b7 \u2193 " + formatRate(rxBps) + " \u2191 " + formatRate(txBps);
-            if (!text.equals(lastText)) {
-                lastText = text;
-                showOrUpdateNotification(text, false);
-            }
-        }
     }
 
     private static byte[] encodeP2pPayload(String gw, String iface) throws IOException {
@@ -810,24 +604,6 @@ public final class VirtualDataEthService extends Service {
         } catch (Throwable ignored) {
             return null;
         }
-    }
-
-    private static String formatRate(long bytesPerSec) {
-        if (bytesPerSec >= 1024L * 1024L) {
-            return String.format(Locale.US, "%.1f MB/s", bytesPerSec / (1024.0 * 1024.0));
-        }
-        if (bytesPerSec >= 1024L) {
-            return String.format(Locale.US, "%.0f KB/s", bytesPerSec / 1024.0);
-        }
-        return bytesPerSec + " B/s";
-    }
-
-    private static long readBigEndianLong(byte[] buf, int off) {
-        long v = 0L;
-        for (int i = 0; i < 8; i++) {
-            v = (v << 8) | (buf[off + i] & 0xFFL);
-        }
-        return v;
     }
 
     private static void wakeCancelPipe(FileDescriptor fd) {

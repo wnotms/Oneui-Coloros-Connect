@@ -60,13 +60,6 @@ public final class VirtualDataControlReceiver extends BroadcastReceiver {
             deliverControlIntent(context, gw);
             return;
         }
-        if (VirtualDataEthService.ACTION_REFRESH_NOTIF.equals(action)) {
-            if (VirtualDataEthService.isServiceRunning()) {
-                deliverControlIntent(context, new Intent(context, VirtualDataEthService.class)
-                        .setAction(VirtualDataEthService.ACTION_REFRESH_NOTIF));
-            }
-            return;
-        }
         if (VirtualDataEthService.ACTION_START.equals(action)) {
             String btAddr = intent.getStringExtra(VirtualDataEthService.EXTRA_BT_ADDR);
             String[] dns = intent.getStringArrayExtra(VirtualDataEthService.EXTRA_DNS);

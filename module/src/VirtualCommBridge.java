@@ -7,7 +7,12 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.ServiceConnection;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.wifi.WifiManager;
+import android.net.wifi.p2p.WifiP2pManager;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
@@ -41,9 +46,8 @@ final class VirtualCommBridge {
     private static final String KEY_SHARE_NET_SHORTCUT = "VCOMM_SHARE_NETWORK_SHORTCUT";
 
     private static final long[] RECONNECT_BACKOFF_MS = {3000L, 8000L, 20000L, 45000L, 60000L};
-    private static final long P2P_STEADY_CHECK_MS = 15000L;
-    private static final long P2P_WIFI_OFF_SAFETY_MS = 30000L;
-    private static final long P2P_NEGOTIATING_CHECK_MS = 2000L;
+    private static final long P2P_NEGOTIATING_CHECK_MS = 2500L;
+    private static final int MAX_P2P_NEGOTIATION_CHECKS = 6;
     private static final long P2P_REQUEST_COOLDOWN_MS = 15000L;
     private static final long P2P_CHANNEL_RETRY_MS = 10000L;
 
@@ -54,7 +58,7 @@ final class VirtualCommBridge {
     private final AtomicInteger frameSerial = new AtomicInteger(1);
     private final AtomicInteger dcpSerial = new AtomicInteger(0);
     private final AtomicInteger dmtpAdditional = new AtomicInteger(1);
-    private final AtomicBoolean wifiReceiverRegistered = new AtomicBoolean();
+    private final AtomicBoolean networkListenersRegistered = new AtomicBoolean();
     private final AtomicBoolean bridgeReceiverRegistered = new AtomicBoolean();
     private final AtomicBoolean tileReceiverRegistered = new AtomicBoolean();
     private final Object ethBindLock = new Object();
@@ -103,52 +107,71 @@ final class VirtualCommBridge {
 
     private short lastRecvDcpSerial = -1;
     private int reconnectAttempt = 0;
+    private int p2pNegotiationAttempts = 0;
 
-    private final Runnable p2pMonitorTask = new Runnable() {
-        @Override
-        public void run() {
-            if (!shareNetEnabled || !oafConnected || !dataCtrlReady) {
+    private final Runnable p2pMonitorTask = this::evaluateP2pState;
+
+    private void evaluateP2pState() {
+        if (!shareNetEnabled || !oafConnected || !dataCtrlReady) {
+            p2pNegotiationAttempts = 0;
+            return;
+        }
+        String iface = CompatSupport.findActiveP2pIface(true);
+        long now = SystemClock.elapsedRealtime();
+        if (iface != null) {
+            activeP2pIface = iface;
+            if (p2pChannelRequested && activeP2pGw != null) {
+                // Steady state: rely purely on P2P/Wi-Fi/network callbacks (zero periodic polling).
+                p2pNegotiationAttempts = 0;
                 return;
             }
-            String iface = CompatSupport.findActiveP2pIface(true);
-            if (iface != null) {
-                activeP2pIface = iface;
-                if (p2pChannelRequested && activeP2pGw != null) {
-                    // Steady state: avoid periodic Binder IPC; check interface liveness infrequently.
-                    worker.postDelayed(this, P2P_STEADY_CHECK_MS);
-                } else {
-                    long now = SystemClock.elapsedRealtime();
-                    if (now < bridgeRetryAfter) {
-                        long waitMs = Math.max(500L, Math.min(bridgeRetryAfter - now, P2P_STEADY_CHECK_MS));
-                        worker.postDelayed(this, waitMs);
-                    } else {
-                        queryP2pGoMacAndSwitch(iface);
-                        worker.postDelayed(this, 4000L);
-                    }
-                }
-            } else {
-                if (p2pChannelRequested || activeP2pGw != null) {
-                    Log.i(TAG, "Wi-Fi P2P interface disappeared; falling back to BT channel");
-                    p2pChannelRequested = false;
-                    activeP2pIface = null;
-                    activeP2pGw = null;
-                    dispatchP2pGateway("", "");
-                    sendDataChannelControl(2, true, false);
-                }
-                if (isWifiEnabled()) {
-                    long now = SystemClock.elapsedRealtime();
-                    if (now - lastP2pRequestElapsed > P2P_REQUEST_COOLDOWN_MS) {
-                        lastP2pRequestElapsed = now;
-                        requestHighSpeedP2p();
-                    }
-                    worker.postDelayed(this, P2P_NEGOTIATING_CHECK_MS);
-                } else {
-                    // Wi-Fi is off; rely on WIFI_STATE_CHANGED_ACTION receiver with a rare safety tick.
-                    worker.postDelayed(this, P2P_WIFI_OFF_SAFETY_MS);
-                }
+            if (now < bridgeRetryAfter) {
+                long waitMs = Math.max(500L, bridgeRetryAfter - now);
+                scheduleP2pEvaluation(waitMs);
+                return;
             }
+            queryP2pGoMacAndSwitch(iface);
+            if (p2pNegotiationAttempts < MAX_P2P_NEGOTIATION_CHECKS) {
+                p2pNegotiationAttempts++;
+                scheduleP2pEvaluation(P2P_NEGOTIATING_CHECK_MS);
+            }
+            return;
         }
-    };
+
+        handleP2pInterfaceLost();
+        if (!isWifiEnabled()) {
+            // Wi-Fi is off: wait passively for WIFI_STATE_CHANGED_ACTION (zero periodic polling).
+            p2pNegotiationAttempts = 0;
+            return;
+        }
+        if (now - lastP2pRequestElapsed > P2P_REQUEST_COOLDOWN_MS && p2pNegotiationAttempts == 0) {
+            lastP2pRequestElapsed = now;
+            requestHighSpeedP2p();
+        }
+        if (p2pNegotiationAttempts < MAX_P2P_NEGOTIATION_CHECKS) {
+            p2pNegotiationAttempts++;
+            scheduleP2pEvaluation(P2P_NEGOTIATING_CHECK_MS);
+        }
+    }
+
+    private void scheduleP2pEvaluation(long delayMs) {
+        worker.removeCallbacks(p2pMonitorTask);
+        if (delayMs <= 0L) {
+            worker.post(p2pMonitorTask);
+        } else {
+            worker.postDelayed(p2pMonitorTask, delayMs);
+        }
+    }
+
+    private void handleP2pInterfaceLost() {
+        if (!p2pChannelRequested && activeP2pGw == null) return;
+        Log.i(TAG, "Wi-Fi P2P interface disappeared; falling back to BT channel");
+        p2pChannelRequested = false;
+        activeP2pIface = null;
+        activeP2pGw = null;
+        dispatchP2pGateway("", "");
+        sendDataChannelControl(2, true, false);
+    }
 
     private final Runnable verifyFallbackTask = () -> {
         if (oafConnected && !handshakeDone) {
@@ -260,7 +283,7 @@ final class VirtualCommBridge {
             Log.w(TAG, "Could not hook PadConnectApplication.onCreate", error);
         }
 
-        // Trigger findPeerAgents immediately whenever PadConnect updates BT/P2P connect state.
+        // Trigger findPeerAgents or P2P re-evaluation immediately when PadConnect updates link state.
         try {
             Class<?> globalState = Class.forName("com.oplus.sdp.ub.u", false, loader);
             for (Method m : globalState.getDeclaredMethods()) {
@@ -270,9 +293,27 @@ final class VirtualCommBridge {
                         triggerConnectSoon(1500L);
                         return res;
                     });
+                } else if ("M".equals(m.getName())
+                        && m.getParameterCount() == 1
+                        && m.getParameterTypes()[0] == boolean.class) {
+                    module.hook(m).intercept(chain -> {
+                        Object res = chain.proceed();
+                        boolean p2pUp = Boolean.TRUE.equals(chain.getArg(0));
+                        onPadConnectP2pStateChanged(p2pUp);
+                        return res;
+                    });
                 }
             }
         } catch (ReflectiveOperationException ignored) {}
+    }
+
+    private void onPadConnectP2pStateChanged(boolean p2pUp) {
+        if (!shareNetEnabled || !oafConnected || !dataCtrlReady) return;
+        worker.post(() -> {
+            if (!shareNetEnabled || !oafConnected || !dataCtrlReady) return;
+            p2pNegotiationAttempts = 0;
+            scheduleP2pEvaluation(p2pUp ? 300L : 0L);
+        });
     }
 
     private void initContext(Context ctx) {
@@ -281,7 +322,7 @@ final class VirtualCommBridge {
         shareNetEnabled = false;
         appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit().putInt(KEY_SHARE_NET_SHORTCUT, 0).apply();
-        ensureWifiStateReceiver(appContext);
+        ensureNetworkEventListeners(appContext);
         ensureBridgeFailedReceiver(appContext);
         ensureTileCommandReceiver(appContext);
         stopDataService();
@@ -354,10 +395,12 @@ final class VirtualCommBridge {
                     worker.post(() -> {
                         if (id == null || !id.equals(gatewayRequestId) || !shareNetEnabled || !oafConnected) return;
                         bridgeRetryAfter = SystemClock.elapsedRealtime() + 30000L;
+                        p2pNegotiationAttempts = 0;
                         p2pChannelRequested = false;
                         activeP2pGw = null;
                         dispatchP2pGateway("", "");
                         sendShareConfirmAndRequestChannel(2);
+                        scheduleP2pEvaluation(30500L);
                     });
                 }
             }, new IntentFilter(VirtualDataEthService.ACTION_BRIDGE_FAILED),
@@ -368,27 +411,90 @@ final class VirtualCommBridge {
         }
     }
 
-    private void ensureWifiStateReceiver(Context ctx) {
-        if (!wifiReceiverRegistered.compareAndSet(false, true)) return;
+    private void ensureNetworkEventListeners(Context ctx) {
+        if (!networkListenersRegistered.compareAndSet(false, true)) return;
         try {
-            IntentFilter filter = new IntentFilter(WifiManager.WIFI_STATE_CHANGED_ACTION);
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(WifiManager.WIFI_STATE_CHANGED_ACTION);
+            filter.addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION);
+            filter.addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION);
             ctx.registerReceiver(new BroadcastReceiver() {
                 @Override public void onReceive(Context c, Intent intent) {
                     if (intent == null) return;
-                    int state = intent.getIntExtra(WifiManager.EXTRA_WIFI_STATE, WifiManager.WIFI_STATE_UNKNOWN);
-                    if (state == WifiManager.WIFI_STATE_ENABLED && shareNetEnabled && oafConnected && dataCtrlReady) {
+                    String action = intent.getAction();
+                    if (WifiManager.WIFI_STATE_CHANGED_ACTION.equals(action)) {
+                        int state = intent.getIntExtra(WifiManager.EXTRA_WIFI_STATE, WifiManager.WIFI_STATE_UNKNOWN);
+                        if (state == WifiManager.WIFI_STATE_ENABLED) {
+                            worker.post(() -> {
+                                if (oafConnected && dataCtrlReady) {
+                                    sendRemoteConfigStatusUpdate();
+                                    if (shareNetEnabled) {
+                                        bridgeRetryAfter = 0L;
+                                        Log.i(TAG, "Wi-Fi turned ON while sharing; resuming high-speed P2P flow");
+                                        startHighSpeedP2pFlow();
+                                    }
+                                }
+                            });
+                        } else if (state == WifiManager.WIFI_STATE_DISABLED
+                                || state == WifiManager.WIFI_STATE_DISABLING) {
+                            worker.post(() -> {
+                                worker.removeCallbacks(p2pMonitorTask);
+                                p2pNegotiationAttempts = 0;
+                                if (oafConnected && dataCtrlReady) {
+                                    handleP2pInterfaceLost();
+                                    sendRemoteConfigStatusUpdate();
+                                }
+                            });
+                        }
+                    } else if (WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION.equals(action)
+                            || WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION.equals(action)) {
                         worker.post(() -> {
-                            bridgeRetryAfter = 0L;
-                            Log.i(TAG, "Wi-Fi turned ON while sharing; resuming high-speed P2P flow");
-                            startHighSpeedP2pFlow();
+                            if (!shareNetEnabled || !oafConnected || !dataCtrlReady) return;
+                            p2pNegotiationAttempts = 0;
+                            scheduleP2pEvaluation(150L);
                         });
                     }
                 }
             }, filter, Context.RECEIVER_EXPORTED);
         } catch (Throwable error) {
-            wifiReceiverRegistered.set(false);
-            Log.w(TAG, "Could not register Wi-Fi state receiver", error);
+            networkListenersRegistered.set(false);
+            Log.w(TAG, "Could not register Wi-Fi/P2P state receiver", error);
+            return;
         }
+
+        // Event-driven ConnectivityManager callbacks avoid background polling for network changes.
+        try {
+            ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                NetworkRequest netReq = new NetworkRequest.Builder()
+                        .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                        .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                        .build();
+                cm.registerNetworkCallback(netReq, new ConnectivityManager.NetworkCallback() {
+                    @Override public void onAvailable(Network network) {
+                        onConnectivityNetworkEvent();
+                    }
+
+                    @Override public void onLost(Network network) {
+                        onConnectivityNetworkEvent();
+                    }
+                }, worker);
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "Could not register ConnectivityManager network callback", error);
+        }
+    }
+
+    private void onConnectivityNetworkEvent() {
+        if (!shareNetEnabled || !oafConnected || !dataCtrlReady) return;
+        if (p2pChannelRequested && activeP2pGw != null) {
+            if (CompatSupport.findActiveP2pIface(true) == null) {
+                handleP2pInterfaceLost();
+            }
+            return;
+        }
+        p2pNegotiationAttempts = 0;
+        scheduleP2pEvaluation(200L);
     }
 
     private void scheduleBoundedReconnect(long initialDelayMs) {
@@ -847,12 +953,11 @@ final class VirtualCommBridge {
 
     private void startHighSpeedP2pFlow() {
         worker.removeCallbacks(p2pMonitorTask);
+        p2pNegotiationAttempts = 0;
         if (isWifiEnabled()) {
             lastP2pRequestElapsed = SystemClock.elapsedRealtime();
             requestHighSpeedP2p();
-            worker.postDelayed(p2pMonitorTask, 1200L);
-        } else {
-            worker.postDelayed(p2pMonitorTask, P2P_WIFI_OFF_SAFETY_MS);
+            scheduleP2pEvaluation(1200L);
         }
     }
 
@@ -887,8 +992,8 @@ final class VirtualCommBridge {
                 Log.i(TAG, "Secondary OAF transport connected accId=" + accId
                         + " transport=" + transportType + " peerAddr=" + peerAddr);
                 if (transportType == 1 && shareNetEnabled && dataCtrlReady) {
-                    worker.removeCallbacks(p2pMonitorTask);
-                    worker.postDelayed(p2pMonitorTask, 300L);
+                    p2pNegotiationAttempts = 0;
+                    scheduleP2pEvaluation(300L);
                 }
                 return;
             }
@@ -923,6 +1028,7 @@ final class VirtualCommBridge {
             remoteP2pMac = null;
             peerBtAddress = null;
             bridgeRetryAfter = 0;
+            p2pNegotiationAttempts = 0;
             p2pRequestedByVcomm = false;
             p2pChannelRequested = false;
             activeP2pGw = null;
@@ -1195,6 +1301,8 @@ final class VirtualCommBridge {
                         if (iface != null) {
                             activeP2pGw = chlAddr;
                             activeP2pIface = iface;
+                            p2pNegotiationAttempts = 0;
+                            worker.removeCallbacks(p2pMonitorTask);
                             Log.i(TAG, "Master switched to HIGH-SPEED Wi-Fi P2P channel! gw="
                                     + chlAddr + " iface=" + iface);
                             dispatchP2pGateway(chlAddr, iface);

@@ -356,16 +356,6 @@
       </div>
       <div class="row">
         <div class="row-info">
-          <div class="row-title">通信共享常驻通知（含实时网速）</div>
-          <div class="row-desc">开启共享网络时在通知栏显示连接通道与上下行网速；关闭后立即隐藏通知，不影响 5G 共享网络。</div>
-        </div>
-        <label class="switch">
-          <input type="checkbox" id="swVpnNotif" checked />
-          <span class="slider"></span>
-        </label>
-      </div>
-      <div class="row">
-        <div class="row-info">
           <div class="row-title">应用接力桥接通知</div>
           <div class="row-desc">将手机推送的应用接力提示转换为通知栏卡片；关闭后不再弹出应用接力通知。</div>
         </div>
@@ -394,8 +384,8 @@
           <small>显示原厂二维码连接弹窗</small>
         </button>
         <button class="btn" id="btnSysNotif" type="button">
-          系统通知设置
-          <small>管理兼容层通知渠道权限</small>
+          应用接力通知设置
+          <small>管理互联服务通知渠道权限</small>
         </button>
         <button class="btn" id="btnRestartBridge" type="button">
           重启 P2P 网桥
@@ -429,7 +419,7 @@
       if (window.apatch && !window.ksu) window.ksu = window.apatch;
       try { window.ksu && window.ksu.enableEdgeToEdge && window.ksu.enableEdgeToEdge(true); } catch (e) {}
 
-      const CACHE_KEY = "tabs9_webui_cache_v3";
+      const CACHE_KEY = "tabs9_webui_cache_v4";
       let cbSeq = 0;
       let staticInfo = { apkVer: "", macPerm: "" };
       let refreshing = false;
@@ -551,7 +541,6 @@
         pills.appendChild(frag);
 
         if (typeof s.highRes === "boolean") $("swHighResCast").checked = s.highRes;
-        if (typeof s.vpnNotif === "boolean") $("swVpnNotif").checked = s.vpnNotif;
         if (typeof s.relayNotif === "boolean") $("swRelayNotif").checked = s.relayNotif;
       }
 
@@ -565,7 +554,7 @@
           'if [ -f /dev/.tabs9_vdata_route/active ]; then read -r gw ifc _ < /dev/.tabs9_vdata_route/active; echo "P2P_GW=$gw $ifc"; else echo "P2P_GW="; fi',
           'echo "ROUTE250=$(ip -4 route show table 250 2>/dev/null | grep "^default" | head -n1)"',
           'PREF=/data/user/0/local.tabs9.opluscompat/shared_prefs/appplatform_global.xml',
-          'if [ -f "$PREF" ]; then grep -E "tabs9_(notify_vpn|notify_app_relay|cast_high_res)" "$PREF" 2>/dev/null | while IFS= read -r l; do echo "PREF=$l"; done; fi',
+          'if [ -f "$PREF" ]; then grep -E "tabs9_(notify_app_relay|cast_high_res)" "$PREF" 2>/dev/null | while IFS= read -r l; do echo "PREF=$l"; done; fi',
           'ps -A -o PID,NAME 2>/dev/null | grep -E "tabs9_p2p_bridge|com\\.heytap\\.accessory|com\\.oplus\\.padconnect|com\\.oplus\\.linker|com\\.oplus\\.ndsf|com\\.oplus\\.account" | while read -r p n; do echo "PROC=$n:$p"; done'
         ].join("; ");
         const res = await exec(script);
@@ -599,7 +588,6 @@
           pidNdsf: procs["com.oplus.ndsf"] || "",
           pidAcct: procs["com.oplus.account"] || "",
           highRes: !(prefs.tabs9_cast_high_res === "0" || prefs.tabs9_cast_high_res === "false"),
-          vpnNotif: !(prefs.tabs9_notify_vpn === "0" || prefs.tabs9_notify_vpn === "false"),
           relayNotif: !(prefs.tabs9_notify_app_relay === "0" || prefs.tabs9_notify_app_relay === "false")
         };
         applyFastState(state);
@@ -646,14 +634,11 @@
         }
       }
 
-      function enqueuePref(key, enabled, onMsg, offMsg, triggerVpnRefresh, cacheField) {
+      function enqueuePref(key, enabled, onMsg, offMsg, cacheField) {
         const prev = prefQueues[key] || Promise.resolve();
         const task = prev.then(async () => {
           const val = enabled ? "1" : "0";
-          let cmd = 'content call --uri content://com.oplus.appplatform.settings --method PUT_global --arg ' + key + ' --extra value:s:' + val;
-          if (triggerVpnRefresh) {
-            cmd += '; am broadcast --user 0 -a local.tabs9.opluscompat.ACTION_VDATA_REFRESH_NOTIF -n local.tabs9.opluscompat/.VirtualDataControlReceiver >/dev/null 2>&1 || true';
-          }
+          const cmd = 'content call --uri content://com.oplus.appplatform.settings --method PUT_global --arg ' + key + ' --extra value:s:' + val;
           const res = await exec(cmd);
           if (res.errno === 0) {
             const patch = {};
@@ -672,17 +657,12 @@
       $("swHighResCast").addEventListener("change", (e) => {
         enqueuePref("tabs9_cast_high_res", e.target.checked,
           "已开启 1080p 高清投屏（下次投屏生效）",
-          "已切回 720p 投屏（下次投屏生效）", false, "highRes");
-      });
-
-      $("swVpnNotif").addEventListener("change", (e) => {
-        enqueuePref("tabs9_notify_vpn", e.target.checked,
-          "已开启通知", "已关闭通知", true, "vpnNotif");
+          "已切回 720p 投屏（下次投屏生效）", "highRes");
       });
 
       $("swRelayNotif").addEventListener("change", (e) => {
         enqueuePref("tabs9_notify_app_relay", e.target.checked,
-          "已开启通知", "已关闭通知", false, "relayNotif");
+          "已开启通知", "已关闭通知", "relayNotif");
       });
 
       $("btnRefresh").addEventListener("click", () => refreshStatus(true));
@@ -703,7 +683,7 @@
       });
 
       $("btnSysNotif").addEventListener("click", async () => {
-        const res = await exec('am start --user 0 -a android.settings.APP_NOTIFICATION_SETTINGS --es android.provider.extra.APP_PACKAGE local.tabs9.opluscompat');
+        const res = await exec('am start --user 0 -a android.settings.APP_NOTIFICATION_SETTINGS --es android.provider.extra.APP_PACKAGE com.oplus.linker');
         if (res.errno !== 0) toast("打开失败: " + res.stderr);
       });
 

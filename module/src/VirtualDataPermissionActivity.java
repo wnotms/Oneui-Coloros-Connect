@@ -8,8 +8,8 @@ import android.os.Bundle;
 import android.util.Log;
 
 /**
- * Translucent helper Activity that obtains BLUETOOTH_CONNECT (and optional POST_NOTIFICATIONS)
- * runtime permission before starting VirtualDataEthService for Communication Sharing.
+ * Translucent helper Activity that obtains BLUETOOTH_CONNECT runtime permission
+ * before starting VirtualDataEthService for Communication Sharing.
  */
 public final class VirtualDataPermissionActivity extends Activity {
     private static final String TAG = "TabS9VDataEth";
@@ -30,11 +30,7 @@ public final class VirtualDataPermissionActivity extends Activity {
         }
         if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
             Log.i(TAG, "Requesting BLUETOOTH_CONNECT permission from user");
-            String[] perms = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                    == PackageManager.PERMISSION_GRANTED
-                    ? new String[]{Manifest.permission.BLUETOOTH_CONNECT}
-                    : new String[]{Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.POST_NOTIFICATIONS};
-            requestPermissions(perms, REQ_BT);
+            requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, REQ_BT);
             return;
         }
         if (btAddr != null && !btAddr.isEmpty()) {

@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.2.0 (2026-11-30)
+
+- **Event-Driven Network & P2P Callbacks (`VirtualCommBridge`)**: Replaced steady-state 15s P2P polling and 30s Wi-Fi-off safety polling with `ConnectivityManager.NetworkCallback`, `WifiP2pManager` connection/state broadcasts, `WifiManager` state events, and `PadConnect` P2P state hooks. Steady-state and Wi-Fi-off Communication Sharing now incur zero periodic wakeups, while P2P upgrade and Bluetooth fallback react immediately to link changes.
+- **Removed Communication Sharing Persistent Notification & Speed Meter**: Removed `VirtualDataEthService` foreground notification, periodic `TabS9-VData-Speed` polling thread, `FOREGROUND_SERVICE` / `POST_NOTIFICATIONS` manifest permissions, and the WebUI toggle (`swVpnNotif`). `VirtualDataEthService` now runs silently as a bound keep-alive service (App Relay notifications remain intact).
+
 ## v1.1.1 (2026-11-30)
 
 - Serialize gateway changes per ETH2 socket, preserve the next phone’s pending gateway, and restore network sharing after a service rebind or native bridge restart.
