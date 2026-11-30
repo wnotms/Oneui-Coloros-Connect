@@ -9,7 +9,6 @@ VNET=10.250.0.0/30
 VPEER=10.250.0.2
 VNET6=fd59:7ab9::/64
 VLOCAL6=fd59:7ab9::1/64
-VPEER6=fd59:7ab9::2
 TABLE=250
 PREF_IN=12505
 PREF_OUT=12510
@@ -30,7 +29,7 @@ route_entry6() {
     case "$2" in
         v6_local) ip -6 route "$action" "$VNET6" dev "$VDEV" scope link proto 99 table "$TABLE" ;;
         v6_default) ip -6 route "$action" default via "$GW6" dev "$IFACE" proto 99 table "$TABLE" ;;
-        v6_incoming) ip -6 rule "$action" pref "$PREF_IN" iif "$IFACE" to "$VPEER6/128" lookup "$TABLE" ;;
+        v6_incoming) ip -6 rule "$action" pref "$PREF_IN" iif "$IFACE" to "$VNET6" lookup "$TABLE" ;;
         v6_outgoing) ip -6 rule "$action" pref "$PREF_OUT" iif "$VDEV" lookup "$TABLE" ;;
     esac
 }

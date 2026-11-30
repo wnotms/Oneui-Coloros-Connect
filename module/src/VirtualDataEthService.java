@@ -176,7 +176,7 @@ public final class VirtualDataEthService extends Service {
         String btAddr = intent.getStringExtra(EXTRA_BT_ADDR);
         String[] dnsList = intent.getStringArrayExtra(EXTRA_DNS);
         int mtu = intent.getIntExtra(EXTRA_MTU, DEFAULT_MTU);
-        if (mtu < 1200 || mtu > DEFAULT_MTU) mtu = DEFAULT_MTU;
+        if (mtu < 1280 || mtu > DEFAULT_MTU) mtu = DEFAULT_MTU;
         if (TextUtils.isEmpty(btAddr)) {
             Log.w(TAG, "START missing bt_addr");
             stopSelf();

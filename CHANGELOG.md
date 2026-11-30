@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.3.1 (2026-11-30)
+
+### Native Bridge Modularization & IPv6 Hardening
+- **Modularized Native C Bridge**: Split `native/tabs9_p2p_bridge.c` into `native/bridge_internal.h`, `native/bridge_packet.c` (checksums, IPv4/IPv6 translation, extension headers, ICMPv6 PMTUD), `native/bridge_l2.c` (ARP, DHCP, ICMPv4, NDP), and `native/tabs9_p2p_bridge.c` (TUN/TAP, auth, session loop). Updated `build_mac_module.py` to compile all 3 C sources automatically and track header/source staleness.
+- **Stateless Multi-Address IPv6 Prefix Translation**: Replaced single-slot `client_ip6` tracking with stateless 1:1 prefix mapping (`fd59:7ab9:1::<IID>` <-> `fd59:7ab9::<IID>`) and updated `p2p_route.sh` incoming IPv6 policy rule to `fd59:7ab9::/64`, supporting simultaneous Android temporary & stable-privacy SLAAC addresses without overwrite collisions.
+- **Periodic Unsolicited RA Refresh**: Added a `timerfd` armed exclusively while IPv6 is active (`600s` interval, `1800s` router lifetime; zero wakeups when IPv6 is inactive) so long-running IPv6 sessions never expire.
+- **IPv6 Extension Headers & ICMPv6 Error (PMTUD) Rewrite**: Walk Hop-by-Hop (`0`), Routing (`43`), Fragment (`44`), AH (`51`), and Destination Options (`60`) before updating L4 checksums (skipping trailing fragments), and rewrite embedded inner IPv6 headers + outer checksums on ICMPv6 error packets (`type < 128`, e.g., Packet Too Big).
+- **RA Withdrawal on Route Failure**: Unconditionally send a `router_lifetime=0` RA and disarm the RA timer whenever a `SET_P2P` request fails or drops IPv6 while IPv6 was previously active.
+- **RFC 8200 / RFC 4861 & Socket I/O Hardening**: Clamped minimum bridge MTU to `1280` (both C and `VirtualDataEthService`), enforced RFC 4861 NDP Hop Limit (`255`), Code (`0`), and ICMPv6 checksum validation, and added a 5s `SO_SNDTIMEO` on the Unix control socket.
+- **Expanded Regression Tests**: Added multi-address IPv6, extension header/fragment, ICMPv6 Packet Too Big, RFC 4861 NDP rejection, MTU clamping, and failed-route RA-withdrawal assertions to `tests/bridge_session.c`.
+
 ## v1.3.0 (2026-11-30)
 
 ### Features & Architecture

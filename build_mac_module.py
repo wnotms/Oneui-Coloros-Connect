@@ -9,8 +9,8 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 ROOT = Path(__file__).resolve().parent
 IS_WINDOWS = os.name == "nt"
-MODULE_VERSION = "1.3.0"
-MODULE_VERSION_CODE = "10300"
+MODULE_VERSION = "1.3.1"
+MODULE_VERSION_CODE = "10301"
 
 APK_SHA256 = "9a8527949a5c4eda363390403954efd85aa4eb960b044b96a7be873ccec5503c"
 DEFAULT_ACC_APK = ROOT / "oem_apks" / "AccessoryFramework_15.6.45.apk"
@@ -65,9 +65,19 @@ def find_ndk_clang(ndk_dir):
     raise FileNotFoundError(f"aarch64-linux-android35-clang not found under {bin_dir}")
 
 
-def compile_native_bridge(ndk_dir, src, dst):
+BRIDGE_SOURCES = (
+    ROOT / "native" / "tabs9_p2p_bridge.c",
+    ROOT / "native" / "bridge_packet.c",
+    ROOT / "native" / "bridge_l2.c",
+)
+BRIDGE_HEADERS = (
+    ROOT / "native" / "bridge_internal.h",
+)
+
+
+def compile_native_bridge(ndk_dir, srcs, dst):
     clang = find_ndk_clang(ndk_dir)
-    cmd = [str(clang), "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(dst), str(src)]
+    cmd = [str(clang), "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(dst), *(str(s) for s in srcs)]
     print("Compiling native bridge:", " ".join(cmd))
     subprocess.run(cmd, check=True)
 
@@ -88,10 +98,10 @@ def main():
                         help="Force recompiling native/tabs9_p2p_bridge with Android NDK before packaging")
     args = parser.parse_args()
 
-    bridge_src = ROOT / "native" / "tabs9_p2p_bridge.c"
     bridge_bin = ROOT / "native" / "tabs9_p2p_bridge"
+    newest_src_mtime = max(p.stat().st_mtime for p in (*BRIDGE_SOURCES, *BRIDGE_HEADERS))
     need_compile = args.compile_bridge or not bridge_bin.is_file() or (
-        bridge_src.stat().st_mtime > bridge_bin.stat().st_mtime and find_ndk(args.ndk) is not None
+        newest_src_mtime > bridge_bin.stat().st_mtime and find_ndk(args.ndk) is not None
     )
     if need_compile:
         ndk = find_ndk(args.ndk)
@@ -99,7 +109,7 @@ def main():
             if not bridge_bin.is_file():
                 parser.error(f"Missing compiled bridge binary: {bridge_bin} (pass --ndk or set ANDROID_NDK_HOME)")
         else:
-            compile_native_bridge(ndk, bridge_src, bridge_bin)
+            compile_native_bridge(ndk, BRIDGE_SOURCES, bridge_bin)
 
     if not args.apk.is_file():
         parser.error(f"Missing AccessoryFramework APK: {args.apk}")

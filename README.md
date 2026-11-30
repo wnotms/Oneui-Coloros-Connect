@@ -1,4 +1,4 @@
-# OneUI - ColorOS Connect (`v1.3.0`)
+# OneUI - ColorOS Connect (`v1.3.1`)
 
 将 OPPO / 一加原厂平板跨屏互联生态移植到 **Samsung Galaxy Tab S9 Wi-Fi（`SM-X710`）**（已验证环境：One UI 7 / Android 15，支持其他 Samsung One UI 7+ / Android 15+ 设备尝试，需 KernelSU 与 LSPosed）。
 
@@ -38,7 +38,10 @@
 │   └── stubs/                   # 仅编译期使用的 libxposed API 102 最小存根
 ├── native/
 │   ├── customize.sh             # KernelSU 安装脚本（校验环境、主用户安装与清理）
-│   ├── tabs9_p2p_bridge.c       # 事件驱动原生 C 网桥（ETH2 TAP IPv4/IPv6 <-> P2P）
+│   ├── bridge_internal.h        # 原生网桥公共常量、数据结构与内部接口
+│   ├── bridge_packet.c          # 校验和、IPv4/IPv6 无状态前缀改写、扩展首部与 ICMPv6 错误改写
+│   ├── bridge_l2.c              # ARP、DHCP、ICMPv4 与 RFC 4861 NDP（RS/RA/NS/NA）应答
+│   ├── tabs9_p2p_bridge.c       # 事件驱动原生 C 网桥主程序（TUN/TAP、鉴权与会话循环）
 │   └── p2p_route.sh             # IPv4/IPv6 策略路由、NAT 转发与守护脚本
 ├── oem_apks/
 │   ├── README.md                # 所需原厂组件版本与校验说明
