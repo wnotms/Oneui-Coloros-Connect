@@ -50,15 +50,17 @@ class InstallTest(unittest.TestCase):
 ui_print() { echo "$*"; }
 abort() { echo "$*"; exit 1; }
 getprop() { case "$1" in
-    ro.product.model) echo SM-X710 ;;
-    ro.build.version.sdk) echo 35 ;;
+    ro.product.model) echo "${MODEL:-SM-X710}" ;;
+    ro.product.manufacturer) echo "${MFR:-samsung}" ;;
+    ro.build.version.sdk) echo "${SDK:-35}" ;;
     sys.boot_completed) echo "$BOOTED" ;;
 esac; }
 """ + template.replace("@INSTALL_PACKAGES@", "\n".join(commands))
 
-    def install(self, fail="", booted="1"):
+    def install(self, fail="", booted="1", model="SM-X710", mfr="samsung", sdk="35"):
         env = dict(os.environ, PATH=f"{self.base}:/usr/bin:/bin", MODPATH=str(self.module),
-                   STORE=str(self.store), FAIL_PACKAGE=fail, BOOTED=booted)
+                   STORE=str(self.store), FAIL_PACKAGE=fail, BOOTED=booted,
+                   MODEL=model, MFR=mfr, SDK=sdk)
         return subprocess.run(["sh"], input=self.script, text=True, env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
@@ -88,6 +90,20 @@ esac; }
         self.assertNotEqual(0, self.install(booted="0").returncode)
         self.assertEqual([], list(self.store.iterdir()))
         self.assertTrue(self.payload.exists())
+
+    def test_other_samsung_sdk35_warns_and_succeeds(self):
+        result = self.install(model="SM-X810", mfr="samsung", sdk="36")
+        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertIn("Warning: untested device/SDK", result.stdout)
+        self.assertIn("Done.", result.stdout)
+
+    def test_rejects_old_sdk_or_non_samsung(self):
+        old_sdk = self.install(sdk="34")
+        self.assertNotEqual(0, old_sdk.returncode)
+        self.assertIn("SDK >= 35", old_sdk.stdout)
+        other_mfr = self.install(model="Pixel", mfr="Google", sdk="35")
+        self.assertNotEqual(0, other_mfr.returncode)
+        self.assertIn("Samsung One UI", other_mfr.stdout)
 
 
 if __name__ == "__main__":

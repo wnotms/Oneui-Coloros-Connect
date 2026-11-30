@@ -41,8 +41,12 @@ public final class LinkerCompat extends XposedModule {
 
     @Override
     public void onPackageLoaded(PackageLoadedParam param) {
-        if (!"SM-X710".equals(Build.MODEL) || Build.VERSION.SDK_INT != 35
-                || !CLIENTS.contains(param.getPackageName())) return;
+        if (!CLIENTS.contains(param.getPackageName())) return;
+        if (Build.VERSION.SDK_INT < 35 || !"samsung".equalsIgnoreCase(Build.MANUFACTURER)) return;
+        if (!"SM-X710".equals(Build.MODEL) || Build.VERSION.SDK_INT != 35) {
+            log(Log.WARN, TAG, "Running on untested Samsung device/SDK: "
+                    + Build.MODEL + " (SDK " + Build.VERSION.SDK_INT + ")");
+        }
         ClassLoader loader = param.getDefaultClassLoader();
         if ("com.oplus.account".equals(param.getPackageName())) {
             try {
@@ -115,7 +119,7 @@ public final class LinkerCompat extends XposedModule {
         Class<?> accessory = Class.forName("ke.a", false, loader);
         Class<?> whitelist = Class.forName("android.app.OplusWhiteListManager", false, loader);
         Class<?> callback = Class.forName("com.oplus.app.IOplusProtectConnection", false, loader);
-        Method event = manager.getDeclaredMethod("x", accessory, String.class, int.class);
+        Method event = HookLookup.findDeclaredMethod(manager, "x", null, accessory, String.class, int.class);
         Method add = whitelist.getDeclaredMethod(
                 "addStageProtectInfo", String.class, List.class, String.class, long.class, callback);
         Method remove = whitelist.getDeclaredMethod("removeStageProtectInfo", String.class);
@@ -299,7 +303,7 @@ public final class LinkerCompat extends XposedModule {
     private void adaptMirrorHints(ClassLoader loader) throws ReflectiveOperationException {
         Class<?> cast = Class.forName("com.oplus.sdp.ub.b", false, loader);
         // Allow the first-frame and teardown callbacks to finish if One UI denies the display hints.
-        keepSystemSettings(cast.getDeclaredMethod("h", int.class));
+        keepSystemSettings(HookLookup.findDeclaredMethod(cast, "h", void.class, int.class));
         ThreadLocal<Boolean> updatingWifiDisplay = new ThreadLocal<>();
         Method write = Settings.Global.class.getMethod("putInt", ContentResolver.class, String.class, int.class);
         hook(write).intercept(chain -> {
@@ -315,7 +319,7 @@ public final class LinkerCompat extends XposedModule {
                 return false;
             }
         });
-        hook(cast.getDeclaredMethod("i", boolean.class)).intercept(chain -> {
+        hook(HookLookup.findDeclaredMethod(cast, "i", void.class, boolean.class)).intercept(chain -> {
             if (Boolean.TRUE.equals(updatingWifiDisplay.get())) return chain.proceed();
             updatingWifiDisplay.set(true);
             try {
@@ -325,7 +329,7 @@ public final class LinkerCompat extends XposedModule {
             }
         });
         Class<?> consistency = Class.forName("com.oplus.sdp.fb.a", false, loader);
-        keepSystemSettings(consistency.getDeclaredMethod("b", Context.class, int.class));
+        keepSystemSettings(HookLookup.findDeclaredMethod(consistency, "b", void.class, Context.class, int.class));
         adaptWifiCastHint(loader, "setCastContent");
     }
 
@@ -360,7 +364,7 @@ public final class LinkerCompat extends XposedModule {
     private void initializePairingDataBus(ClassLoader loader) throws ReflectiveOperationException {
         Class<?> pairing = Class.forName("com.oplus.padconnect.cast.ui.DeviceConnectActivity", false, loader);
         Class<?> linkManager = Class.forName("com.oplus.padconnect.linkmanager.LinkManager", false, loader);
-        Method getManager = linkManager.getDeclaredMethod("q");
+        Method getManager = HookLookup.findSingletonGetter(linkManager, "q");
         Method initialize = linkManager.getDeclaredMethod("t");
         Field publishers = linkManager.getField("e");
         Field subscriber = linkManager.getField("f");

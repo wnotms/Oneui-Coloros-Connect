@@ -71,7 +71,7 @@ final class ScreenMirrorBridge {
     private void hookPadConnectStartup(LinkerCompat module, ClassLoader loader) {
         try {
             Class<?> appClass = Class.forName("com.oplus.padconnect.PadConnectApplication", false, loader);
-            Field ctxField = appClass.getField("f");
+            Field ctxField = HookLookup.findField(appClass, "f", Context.class, true);
             module.hook(appClass.getDeclaredMethod("onCreate")).intercept(chain -> {
                 Object res = chain.proceed();
                 try {

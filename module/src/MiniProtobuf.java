@@ -75,6 +75,21 @@ final class MiniProtobuf {
         return out.toByteArray();
     }
 
+    static byte[] encodeSlaveIpv6Sync(List<String> ipv6Addrs, byte[] p2pMac) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(64);
+        if (ipv6Addrs != null) {
+            for (String addr : ipv6Addrs) {
+                if (addr != null && !addr.isEmpty()) {
+                    writeStringField(out, 1, addr);
+                }
+            }
+        }
+        if (p2pMac != null && p2pMac.length > 0) {
+            writeBytesField(out, 2, p2pMac);
+        }
+        return out.toByteArray();
+    }
+
     static byte[] encodeShareDataChange(boolean connected, String reason) {
         ByteArrayOutputStream out = new ByteArrayOutputStream(20);
         writeVarintField(out, 1, connected ? 1 : 0);
@@ -126,7 +141,10 @@ final class MiniProtobuf {
     }
 
     static void writeStringField(ByteArrayOutputStream out, int fieldNumber, String value) {
-        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        writeBytesField(out, fieldNumber, value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    static void writeBytesField(ByteArrayOutputStream out, int fieldNumber, byte[] bytes) {
         writeRawVarint(out, ((long) fieldNumber << 3) | 2L);
         writeRawVarint(out, bytes.length);
         out.write(bytes, 0, bytes.length);

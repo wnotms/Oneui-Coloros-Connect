@@ -28,18 +28,18 @@ final class SenselessReconnect {
         Class<?> agent = Class.forName("kc.a", false, loader);
         Class<?> job = Class.forName("fz.k1", false, loader);
         Class<?> connector = Class.forName("rc.j", false, loader);
-        Method isDuplicate = scheduler.getDeclaredMethod("b", options);
-        Method sameConnection = Class.forName("g2.a", false, loader)
-                .getDeclaredMethod("C", options, options);
-        Field runningTask = scheduler.getField("d");
-        Field runningOptions = task.getField("c");
-        Field deferred = task.getField("f");
-        Field optionsAgent = options.getField("a");
-        Field agentId = agent.getField("a");
-        Field optionsConnector = options.getField("h");
+        Method isDuplicate = HookLookup.findDeclaredMethod(scheduler, "b", boolean.class, options);
+        Method sameConnection = HookLookup.findDeclaredMethod(
+                Class.forName("g2.a", false, loader), "C", boolean.class, options, options);
+        Field runningTask = HookLookup.findField(scheduler, "d", task, false);
+        Field runningOptions = HookLookup.findField(task, "c", options, false);
+        Field deferred = HookLookup.findField(task, "f", job, false);
+        Field optionsAgent = HookLookup.findField(options, "a", agent, false);
+        Field agentId = HookLookup.findField(agent, "a", String.class, false);
+        Field optionsConnector = HookLookup.findField(options, "h", connector, false);
         Object rfcomm = connector.getField("e").get(null);
         Method isActive = job.getMethod("isActive");
-        Method cancel = job.getMethod("d", CancellationException.class);
+        Method cancel = HookLookup.findMethod(job, "d", void.class, CancellationException.class);
 
         module.hook(isDuplicate).intercept(chain -> {
             Object result = chain.proceed();

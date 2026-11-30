@@ -1,6 +1,20 @@
 #!/system/bin/sh
-[ "$(getprop ro.product.model)" = SM-X710 ] || abort "Requires SM-X710"
-[ "$(getprop ro.build.version.sdk)" = 35 ] || abort "Requires Android 15"
+SDK=$(getprop ro.build.version.sdk)
+MODEL=$(getprop ro.product.model)
+MFR=$(getprop ro.product.manufacturer)
+case "$SDK" in
+    ''|*[!0-9]*) abort "Unable to determine Android SDK version ($SDK)" ;;
+esac
+[ "$SDK" -ge 35 ] || abort "Requires Android 15+ (SDK >= 35, got $SDK)"
+if [ -n "$MFR" ]; then
+    case "$MFR" in
+        [Ss][Aa][Mm][Ss][Uu][Nn][Gg]) ;;
+        *) abort "Requires a Samsung One UI device (got $MFR $MODEL)" ;;
+    esac
+fi
+if [ "$MODEL" != SM-X710 ] || [ "$SDK" != 35 ]; then
+    ui_print "! Warning: untested device/SDK ($MODEL / SDK $SDK); validated on SM-X710 / Android 15 (SDK 35)"
+fi
 chmod 0755 "$MODPATH/service.sh"
 chmod 0755 "$MODPATH/p2p_route.sh"
 chmod 0755 "$MODPATH/bin/tabs9_p2p_bridge"

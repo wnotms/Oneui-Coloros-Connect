@@ -9,9 +9,12 @@ import android.util.Log;
 import java.io.Closeable;
 import java.lang.reflect.Method;
 import java.net.Inet4Address;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
+import java.util.ArrayList;
 import java.util.Enumeration;
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -113,6 +116,79 @@ final class CompatSupport {
         return o[0] == 10
                 || (o[0] == 172 && o[1] >= 16 && o[1] <= 31)
                 || (o[0] == 192 && o[1] == 168);
+    }
+
+    /** Strips optional %iface zone suffix from an IPv6 literal. */
+    static String stripIpv6Zone(String ip) {
+        if (TextUtils.isEmpty(ip)) return "";
+        String trimmed = ip.trim();
+        int pct = trimmed.indexOf('%');
+        return pct >= 0 ? trimmed.substring(0, pct) : trimmed;
+    }
+
+    /**
+     * Validates a Wi-Fi Direct gateway IPv6 address (typically link-local fe80::...
+     * or global/ULA unicast, excluding loopback, multicast, unspecified, and our
+     * internal eth9/vdata0 ULA prefix fd59:7ab9::/32).
+     */
+    static boolean isValidP2pGateway6(String ip) {
+        String clean = stripIpv6Zone(ip);
+        if (clean.isEmpty() || !clean.contains(":") || clean.length() > 45) return false;
+        for (int i = 0; i < clean.length(); i++) {
+            char c = clean.charAt(i);
+            boolean ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+                    || (c >= 'A' && c <= 'F') || c == ':';
+            if (!ok) return false;
+        }
+        try {
+            InetAddress addr = InetAddress.getByName(clean);
+            if (!(addr instanceof Inet6Address)) return false;
+            if (addr.isAnyLocalAddress() || addr.isLoopbackAddress() || addr.isMulticastAddress()) {
+                return false;
+            }
+            byte[] b = addr.getAddress();
+            if ((b[0] & 0xFF) == 0xFD && (b[1] & 0xFF) == 0x59
+                    && (b[2] & 0xFF) == 0x7A && (b[3] & 0xFF) == 0xB9) {
+                return false;
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Returns non-loopback IPv6 addresses assigned to the given Linux interface (zone stripped). */
+    static List<String> getInterfaceIpv6Addrs(String iface) {
+        List<String> result = new ArrayList<>();
+        if (TextUtils.isEmpty(iface)) return result;
+        try {
+            NetworkInterface ni = NetworkInterface.getByName(iface);
+            if (ni == null || !ni.isUp()) return result;
+            Enumeration<InetAddress> addrs = ni.getInetAddresses();
+            while (addrs.hasMoreElements()) {
+                InetAddress addr = addrs.nextElement();
+                if (addr instanceof Inet6Address && !addr.isLoopbackAddress() && !addr.isMulticastAddress()) {
+                    String host = stripIpv6Zone(addr.getHostAddress());
+                    if (!host.isEmpty()) result.add(host);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return result;
+    }
+
+    static byte[] parseMacBytes(String mac) {
+        if (!isValidMac(mac)) return null;
+        String[] parts = mac.split(":");
+        if (parts.length != 6) return null;
+        byte[] out = new byte[6];
+        for (int i = 0; i < 6; i++) {
+            try {
+                out[i] = (byte) Integer.parseInt(parts[i], 16);
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return out;
     }
 
     /** Validates a Linux Wi-Fi Direct group interface name (e.g. p2p-wlan0-0, p2p-p2p0-0). */

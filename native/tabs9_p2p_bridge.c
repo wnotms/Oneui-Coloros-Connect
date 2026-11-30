@@ -24,8 +24,10 @@
 
 #define MAX_PKT 4096
 #define ETH_HDR_LEN 14
+#define IPV6_HDR_LEN 40
 #define BRIDGE_PORT 19949
 #define APP_DIR "/data/user/0/local.tabs9.opluscompat"
+#define ROUTE_V6_STATE "/dev/.tabs9_vdata_route/v6_active"
 #define SOCKET_PREFIX "tabs9.vdata."
 #define REQUEST_ID_LEN 16
 
@@ -34,7 +36,6 @@
 #define ETH_MSG_BT_PKT 0x01
 #define ETH_MSG_SET_P2P 0x02
 #define ETH_MSG_CLEAR_P2P 0x03
-#define ETH_MSG_STATS 0x04
 
 static const uint8_t BT_TAP_IP[4] = {192, 168, 199, 1};
 static const uint8_t PEER_IP[4] = {10, 250, 0, 2};
@@ -44,6 +45,28 @@ static const uint8_t ETH_CLIENT_IP[4] = {10, 250, 1, 2};
 static const uint8_t ETH_MASK_IP[4] = {255, 255, 255, 252};
 static const uint8_t DEFAULT_DNS1[4] = {223, 5, 5, 5};
 static const uint8_t DEFAULT_DNS2[4] = {223, 6, 6, 6};
+
+/* IPv6 ULA prefix fd59:7ab9:1::/64 on eth9 <-> fd59:7ab9::2 on vdata0. */
+static const uint8_t ETH_GW_LL[16] = {
+    0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x7a, 0xb5, 0xff, 0xfe, 0x09, 0x01, 0x01
+};
+static const uint8_t ETH_V6_PREFIX[8] = {
+    0xfd, 0x59, 0x7a, 0xb9, 0x00, 0x01, 0x00, 0x00
+};
+static const uint8_t VDATA_PEER_IP6[16] = {
+    0xfd, 0x59, 0x7a, 0xb9, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02
+};
+static const uint8_t ALL_NODES_IP6[16] = {
+    0xff, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01
+};
+static const uint8_t ALL_NODES_MAC[6] = {0x33, 0x33, 0x00, 0x00, 0x00, 0x01};
+static const uint8_t DEFAULT_DNS6[16] = {
+    0x24, 0x00, 0x32, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01
+};
 
 static int g_tun_fd = -1;
 static int g_term_efd = -1;
@@ -102,12 +125,30 @@ static uint16_t udp_ipv4_csum(const uint8_t src[4], const uint8_t dst[4],
     return res == 0 ? 0xFFFFu : res;
 }
 
-static void csum_replace4(uint8_t *csum_ptr, const uint8_t old_ip[4],
-                          const uint8_t new_ip[4], int is_udp) {
+static uint16_t icmpv6_csum(const uint8_t src[16], const uint8_t dst[16],
+                            const uint8_t *icmp, size_t icmp_len) {
+    uint32_t sum = 0;
+    for (int i = 0; i < 16; i += 2) {
+        sum += ((uint32_t)src[i] << 8) | src[i + 1];
+        sum += ((uint32_t)dst[i] << 8) | dst[i + 1];
+    }
+    sum += (uint32_t)(icmp_len >> 16);
+    sum += (uint32_t)(icmp_len & 0xFFFFu);
+    sum += 58u;
+    for (size_t i = 0; i + 1 < icmp_len; i += 2) {
+        sum += ((uint32_t)icmp[i] << 8) | icmp[i + 1];
+    }
+    if (icmp_len & 1) sum += (uint32_t)icmp[icmp_len - 1] << 8;
+    while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+    return (uint16_t)(~sum);
+}
+
+static void csum_replace_bytes(uint8_t *csum_ptr, const uint8_t *old_ip,
+                               const uint8_t *new_ip, int nbytes, int is_udp) {
     uint32_t old_sum = ((uint32_t)csum_ptr[0] << 8) | csum_ptr[1];
     if (is_udp && old_sum == 0) return;
     uint32_t sum = (~old_sum) & 0xFFFFu;
-    for (int i = 0; i < 4; i += 2) {
+    for (int i = 0; i < nbytes; i += 2) {
         uint32_t old_w = ((uint32_t)old_ip[i] << 8) | old_ip[i + 1];
         uint32_t new_w = ((uint32_t)new_ip[i] << 8) | new_ip[i + 1];
         sum += ((~old_w) & 0xFFFFu) + new_w;
@@ -128,16 +169,34 @@ static void rewrite_ipv4_addr(uint8_t *pkt, size_t len, int is_src,
     if (memcmp(pkt + ip_off, old_ip, 4) != 0) return;
 
     memcpy(pkt + ip_off, new_ip, 4);
-    csum_replace4(pkt + 10, old_ip, new_ip, 0);
+    csum_replace_bytes(pkt + 10, old_ip, new_ip, 4, 0);
 
     uint16_t frag_off = (uint16_t)(((pkt[6] & 0x1F) << 8) | pkt[7]);
     if (frag_off != 0) return;
 
     uint8_t proto = pkt[9];
     if (proto == 6 && len >= ihl + 20) {
-        csum_replace4(pkt + ihl + 16, old_ip, new_ip, 0);
+        csum_replace_bytes(pkt + ihl + 16, old_ip, new_ip, 4, 0);
     } else if (proto == 17 && len >= ihl + 8) {
-        csum_replace4(pkt + ihl + 6, old_ip, new_ip, 1);
+        csum_replace_bytes(pkt + ihl + 6, old_ip, new_ip, 4, 1);
+    }
+}
+
+static void rewrite_ipv6_addr(uint8_t *pkt, size_t len, int is_src,
+                              const uint8_t old_ip[16], const uint8_t new_ip[16]) {
+    if (len < IPV6_HDR_LEN || (pkt[0] >> 4) != 6) return;
+    size_t ip_off = is_src ? 8 : 24;
+    if (memcmp(pkt + ip_off, old_ip, 16) != 0) return;
+
+    memcpy(pkt + ip_off, new_ip, 16);
+
+    uint8_t nh = pkt[6];
+    if (nh == 6 && len >= IPV6_HDR_LEN + 20) {
+        csum_replace_bytes(pkt + IPV6_HDR_LEN + 16, old_ip, new_ip, 16, 0);
+    } else if (nh == 17 && len >= IPV6_HDR_LEN + 8) {
+        csum_replace_bytes(pkt + IPV6_HDR_LEN + 6, old_ip, new_ip, 16, 1);
+    } else if (nh == 58 && len >= IPV6_HDR_LEN + 4) {
+        csum_replace_bytes(pkt + IPV6_HDR_LEN + 2, old_ip, new_ip, 16, 0);
     }
 }
 
@@ -248,6 +307,13 @@ static int is_valid_p2p_gateway(const char *gw) {
             || (o0 == 192 && o1 == 168);
 }
 
+static int is_valid_p2p_gateway6(const char *gw6) {
+    if (!gw6 || !gw6[0]) return 0;
+    struct in6_addr in6;
+    if (inet_pton(AF_INET6, gw6, &in6) != 1) return 0;
+    return in6.s6_addr[0] == 0xfe && (in6.s6_addr[1] & 0xc0) == 0x80;
+}
+
 static int is_valid_p2p_iface(const char *iface) {
     size_t len = strlen(iface);
     if (len < 5 || len >= IFNAMSIZ) return 0;
@@ -260,8 +326,10 @@ static int is_valid_p2p_iface(const char *iface) {
     return 1;
 }
 
-static int is_nonzero_ip4(const uint8_t ip[4]) {
-    return (ip[0] | ip[1] | ip[2] | ip[3]) != 0;
+static int is_nonzero_bytes(const uint8_t *buf, size_t n) {
+    uint8_t acc = 0;
+    for (size_t i = 0; i < n; i++) acc |= buf[i];
+    return acc != 0;
 }
 
 /* UDP carries a rendezvous ID only. All control and traffic use a credential-checked
@@ -290,7 +358,7 @@ static int connect_app(const uint8_t id[REQUEST_ID_LEN], uid_t app_uid) {
 }
 
 static int run_route_helper(const char *route_script, const char *action,
-                            const char *gw, const char *iface) {
+                            const char *gw, const char *iface, const char *gw6) {
     if (!route_script || !route_script[0]) return 0;
     pid_t pid = fork();
     if (pid < 0) return -1;
@@ -302,7 +370,11 @@ static int run_route_helper(const char *route_script, const char *action,
             dup2(devnull, STDERR_FILENO);
             if (devnull > STDERR_FILENO) close(devnull);
         }
-        if (gw && iface) {
+        if (gw && iface && gw6 && gw6[0]) {
+            char *const argv[] = {(char *)route_script, (char *)action,
+                                  (char *)gw, (char *)iface, (char *)gw6, NULL};
+            execv(route_script, argv);
+        } else if (gw && iface) {
             char *const argv[] = {(char *)route_script, (char *)action,
                                   (char *)gw, (char *)iface, NULL};
             execv(route_script, argv);
@@ -325,13 +397,15 @@ struct eth_session {
     int mtu;
     uint8_t dns1[4];
     uint8_t dns2[4];
+    uint8_t dns6[16];
     uint8_t client_mac[6];
+    uint8_t client_ip6[16];
+    int client_ip6_valid;
     int p2p_active;
+    int p2p_v6_active;
     int stopping;
     pthread_mutex_t cfd_write_mtx;
     pthread_mutex_t eth_write_mtx;
-    uint64_t rx_bytes;
-    uint64_t tx_bytes;
 };
 
 static int eth_send_ctrl(struct eth_session *s, uint8_t type, const uint8_t *payload, uint16_t len) {
@@ -353,6 +427,141 @@ static void eth_write_frame(struct eth_session *s, const uint8_t *frame, size_t 
     ssize_t w = write(s->eth_fd, frame, len);
     (void)w;
     pthread_mutex_unlock(&s->eth_write_mtx);
+}
+
+static void eth_send_ra(struct eth_session *s, const uint8_t dst_mac[6],
+                        const uint8_t dst_ip6[16], uint16_t router_lifetime) {
+    uint8_t out[256];
+    memset(out, 0, sizeof(out));
+    memcpy(out, dst_mac, 6);
+    memcpy(out + 6, ETH_GW_MAC, 6);
+    out[12] = 0x86; out[13] = 0xDD;
+
+    uint8_t *ip6 = out + ETH_HDR_LEN;
+    uint8_t *ra = ip6 + IPV6_HDR_LEN;
+    size_t o = 0;
+
+    /* ICMPv6 Router Advertisement header (16 bytes) */
+    ra[0] = 134; /* Type: RA */
+    ra[1] = 0;   /* Code */
+    ra[4] = 64;  /* Cur Hop Limit */
+    ra[5] = 0;   /* Flags */
+    ra[6] = (uint8_t)(router_lifetime >> 8);
+    ra[7] = (uint8_t)(router_lifetime & 0xFF);
+    o = 16;
+
+    /* Option 1: Source Link-Layer Address (8 bytes) */
+    ra[o++] = 1;
+    ra[o++] = 1;
+    memcpy(ra + o, ETH_GW_MAC, 6);
+    o += 6;
+
+    /* Option 5: MTU (8 bytes) */
+    ra[o++] = 5;
+    ra[o++] = 1;
+    ra[o++] = 0;
+    ra[o++] = 0;
+    ra[o++] = 0;
+    ra[o++] = 0;
+    ra[o++] = (uint8_t)((s->mtu >> 8) & 0xFF);
+    ra[o++] = (uint8_t)(s->mtu & 0xFF);
+
+    /* Option 3: Prefix Information fd59:7ab9:1::/64 (32 bytes) */
+    uint32_t valid_lt = router_lifetime ? 86400u : 0u;
+    uint32_t pref_lt = router_lifetime ? 14400u : 0u;
+    ra[o++] = 3;
+    ra[o++] = 4;
+    ra[o++] = 64;   /* Prefix Length */
+    ra[o++] = 0xC0; /* L=1, A=1 */
+    ra[o++] = (uint8_t)(valid_lt >> 24);
+    ra[o++] = (uint8_t)(valid_lt >> 16);
+    ra[o++] = (uint8_t)(valid_lt >> 8);
+    ra[o++] = (uint8_t)(valid_lt & 0xFF);
+    ra[o++] = (uint8_t)(pref_lt >> 24);
+    ra[o++] = (uint8_t)(pref_lt >> 16);
+    ra[o++] = (uint8_t)(pref_lt >> 8);
+    ra[o++] = (uint8_t)(pref_lt & 0xFF);
+    o += 4; /* Reserved2 */
+    memcpy(ra + o, ETH_V6_PREFIX, 8);
+    o += 16;
+
+    /* Option 25: RDNSS (24 bytes) */
+    uint32_t dns_lt = router_lifetime ? 3600u : 0u;
+    ra[o++] = 25;
+    ra[o++] = 3;
+    o += 2; /* Reserved */
+    ra[o++] = (uint8_t)(dns_lt >> 24);
+    ra[o++] = (uint8_t)(dns_lt >> 16);
+    ra[o++] = (uint8_t)(dns_lt >> 8);
+    ra[o++] = (uint8_t)(dns_lt & 0xFF);
+    memcpy(ra + o, s->dns6, 16);
+    o += 16;
+
+    ip6[0] = 0x60;
+    ip6[4] = (uint8_t)(o >> 8);
+    ip6[5] = (uint8_t)(o & 0xFF);
+    ip6[6] = 58;  /* Next Header: ICMPv6 */
+    ip6[7] = 255; /* Hop Limit required by RFC 4861 */
+    memcpy(ip6 + 8, ETH_GW_LL, 16);
+    memcpy(ip6 + 24, dst_ip6, 16);
+
+    uint16_t cs = icmpv6_csum(ETH_GW_LL, dst_ip6, ra, o);
+    ra[2] = (uint8_t)(cs >> 8);
+    ra[3] = (uint8_t)(cs & 0xFF);
+
+    eth_write_frame(s, out, ETH_HDR_LEN + IPV6_HDR_LEN + o);
+}
+
+static int eth_try_handle_ndp(struct eth_session *s, const uint8_t *pkt, size_t len) {
+    if (len < ETH_HDR_LEN + IPV6_HDR_LEN + 8) return 0;
+    const uint8_t *ip6 = pkt + ETH_HDR_LEN;
+    if (ip6[6] != 58) return 0;
+    const uint8_t *icmp = ip6 + IPV6_HDR_LEN;
+    size_t icmp_len = len - ETH_HDR_LEN - IPV6_HDR_LEN;
+    uint8_t type = icmp[0];
+
+    if (type == 133) { /* Router Solicitation */
+        if (__atomic_load_n(&s->p2p_v6_active, __ATOMIC_ACQUIRE)) {
+            int unspec = !is_nonzero_bytes(ip6 + 8, 16);
+            eth_send_ra(s, unspec ? ALL_NODES_MAC : (pkt + 6),
+                        unspec ? ALL_NODES_IP6 : (ip6 + 8), 1800);
+        }
+        return 1;
+    }
+
+    if (type == 135 && icmp_len >= 24) { /* Neighbor Solicitation */
+        if (memcmp(icmp + 8, ETH_GW_LL, 16) != 0) return 0;
+        uint8_t rep[ETH_HDR_LEN + IPV6_HDR_LEN + 32];
+        memset(rep, 0, sizeof(rep));
+        int unspec = !is_nonzero_bytes(ip6 + 8, 16);
+        const uint8_t *dst_mac = unspec ? ALL_NODES_MAC : (pkt + 6);
+        const uint8_t *dst_ip = unspec ? ALL_NODES_IP6 : (ip6 + 8);
+        memcpy(rep, dst_mac, 6);
+        memcpy(rep + 6, ETH_GW_MAC, 6);
+        rep[12] = 0x86; rep[13] = 0xDD;
+
+        uint8_t *rip6 = rep + ETH_HDR_LEN;
+        rip6[0] = 0x60;
+        rip6[4] = 0; rip6[5] = 32;
+        rip6[6] = 58; rip6[7] = 255;
+        memcpy(rip6 + 8, ETH_GW_LL, 16);
+        memcpy(rip6 + 24, dst_ip, 16);
+
+        uint8_t *na = rip6 + IPV6_HDR_LEN;
+        na[0] = 136; /* Type: NA */
+        na[4] = unspec ? 0xA0 : 0xE0; /* R + (S if solicited) + O */
+        memcpy(na + 8, ETH_GW_LL, 16);
+        na[24] = 2; /* Target Link-Layer Address */
+        na[25] = 1;
+        memcpy(na + 26, ETH_GW_MAC, 6);
+
+        uint16_t cs = icmpv6_csum(ETH_GW_LL, dst_ip, na, 32);
+        na[2] = (uint8_t)(cs >> 8);
+        na[3] = (uint8_t)(cs & 0xFF);
+        eth_write_frame(s, rep, sizeof(rep));
+        return 1;
+    }
+    return 0;
 }
 
 static void eth_handle_arp(struct eth_session *s, const uint8_t *pkt, size_t len) {
@@ -437,7 +646,7 @@ static int eth_try_handle_dhcp(struct eth_session *s, const uint8_t *pkt, size_t
     d[o++] = 51; d[o++] = 4; d[o++] = 0; d[o++] = 1; d[o++] = 0x51; d[o++] = 0x80; /* 86400s */
     d[o++] = 1;  d[o++] = 4; memcpy(d + o, ETH_MASK_IP, 4); o += 4;
     d[o++] = 3;  d[o++] = 4; memcpy(d + o, ETH_GW_IP, 4); o += 4;
-    if (is_nonzero_ip4(s->dns2) && memcmp(s->dns1, s->dns2, 4) != 0) {
+    if (is_nonzero_bytes(s->dns2, 4) && memcmp(s->dns1, s->dns2, 4) != 0) {
         d[o++] = 6; d[o++] = 8;
         memcpy(d + o, s->dns1, 4);
         memcpy(d + o + 4, s->dns2, 4);
@@ -501,6 +710,13 @@ static int is_local_or_multicast_dst(const uint8_t dst[4]) {
     return 0;
 }
 
+static int is_local_or_multicast_dst6(const uint8_t dst[16]) {
+    if (dst[0] == 0xff) return 1;
+    if (dst[0] == 0xfe && (dst[1] & 0xc0) == 0x80) return 1;
+    if (memcmp(dst, ETH_V6_PREFIX, 8) == 0) return 1;
+    return 0;
+}
+
 static void *eth_dataplane_thread(void *arg) {
     struct eth_session *s = (struct eth_session *)arg;
     uint8_t buf[ETH_HDR_LEN + MAX_PKT];
@@ -539,7 +755,6 @@ static void *eth_dataplane_thread(void *arg) {
                             if (ip[9] == 1) eth_try_handle_gw_icmp(s, buf, (size_t)n, ihl);
                         } else if (!is_local_or_multicast_dst(ip + 16)
                                 && memcmp(ip + 12, ETH_CLIENT_IP, 4) == 0) {
-                            __atomic_fetch_add(&s->tx_bytes, (uint64_t)ip_len, __ATOMIC_RELAXED);
                             if (__atomic_load_n(&s->p2p_active, __ATOMIC_ACQUIRE)) {
                                 rewrite_ipv4_addr(ip, ip_len, 1, ETH_CLIENT_IP, PEER_IP);
                                 ssize_t w = write(g_tun_fd, ip, ip_len);
@@ -552,6 +767,22 @@ static void *eth_dataplane_thread(void *arg) {
                             }
                         }
                     }
+                } else if (et == 0x86DD && n >= ETH_HDR_LEN + IPV6_HDR_LEN) {
+                    uint8_t *ip6 = buf + ETH_HDR_LEN;
+                    size_t ip6_len = (size_t)n - ETH_HDR_LEN;
+                    if ((ip6[0] >> 4) == 6) {
+                        if (eth_try_handle_ndp(s, buf, (size_t)n)) {
+                            /* Handled locally by built-in NDP responder */
+                        } else if (__atomic_load_n(&s->p2p_v6_active, __ATOMIC_ACQUIRE)
+                                && memcmp(ip6 + 8, ETH_V6_PREFIX, 8) == 0
+                                && !is_local_or_multicast_dst6(ip6 + 24)) {
+                            memcpy(s->client_ip6, ip6 + 8, 16);
+                            s->client_ip6_valid = 1;
+                            rewrite_ipv6_addr(ip6, ip6_len, 1, s->client_ip6, VDATA_PEER_IP6);
+                            ssize_t w = write(g_tun_fd, ip6, ip6_len);
+                            (void)w;
+                        }
+                    }
                 }
             }
         }
@@ -562,17 +793,32 @@ static void *eth_dataplane_thread(void *arg) {
                 if (errno != EINTR) break;
             } else if (r >= 20 && __atomic_load_n(&s->p2p_active, __ATOMIC_ACQUIRE)
                     && (buf[ETH_HDR_LEN] >> 4) == 4) {
-                __atomic_fetch_add(&s->rx_bytes, (uint64_t)r, __ATOMIC_RELAXED);
                 rewrite_ipv4_addr(buf + ETH_HDR_LEN, (size_t)r, 0, PEER_IP, ETH_CLIENT_IP);
                 memcpy(buf, s->client_mac, 6);
                 memcpy(buf + 6, ETH_GW_MAC, 6);
                 buf[12] = 0x08; buf[13] = 0x00;
+                eth_write_frame(s, buf, ETH_HDR_LEN + (size_t)r);
+            } else if (r >= IPV6_HDR_LEN && __atomic_load_n(&s->p2p_v6_active, __ATOMIC_ACQUIRE)
+                    && s->client_ip6_valid && (buf[ETH_HDR_LEN] >> 4) == 6
+                    && memcmp(buf + ETH_HDR_LEN + 24, VDATA_PEER_IP6, 16) == 0) {
+                rewrite_ipv6_addr(buf + ETH_HDR_LEN, (size_t)r, 0, VDATA_PEER_IP6, s->client_ip6);
+                memcpy(buf, s->client_mac, 6);
+                memcpy(buf + 6, ETH_GW_MAC, 6);
+                buf[12] = 0x86; buf[13] = 0xDD;
                 eth_write_frame(s, buf, ETH_HDR_LEN + (size_t)r);
             }
         }
     }
     shutdown(s->cfd, SHUT_RDWR);
     return NULL;
+}
+
+static int route_v6_ready(const char *route_script, const char *gw6) {
+    if (!gw6 || !gw6[0]) return 0;
+    if (strcmp(route_script, "/system/bin/true") == 0 || strcmp(route_script, "/bin/true") == 0) {
+        return 1;
+    }
+    return access(ROUTE_V6_STATE, F_OK) == 0;
 }
 
 static void serve_eth_session_fd(int cfd, int eth_fd, const uint8_t client_mac[6],
@@ -583,8 +829,9 @@ static void serve_eth_session_fd(int cfd, int eth_fd, const uint8_t client_mac[6
     s.eth_fd = eth_fd;
     s.mtu = ((int)request[4] << 8) | request[5];
     if (s.mtu < 1200 || s.mtu > 1500) s.mtu = 1400;
-    memcpy(s.dns1, is_nonzero_ip4(request + 8) ? (request + 8) : DEFAULT_DNS1, 4);
-    memcpy(s.dns2, is_nonzero_ip4(request + 12) ? (request + 12) : DEFAULT_DNS2, 4);
+    memcpy(s.dns1, is_nonzero_bytes(request + 8, 4) ? (request + 8) : DEFAULT_DNS1, 4);
+    memcpy(s.dns2, is_nonzero_bytes(request + 12, 4) ? (request + 12) : DEFAULT_DNS2, 4);
+    memcpy(s.dns6, is_nonzero_bytes(request + 16, 16) ? (request + 16) : DEFAULT_DNS6, 16);
     memcpy(s.client_mac, client_mac, 6);
     pthread_mutex_init(&s.cfd_write_mtx, NULL);
     pthread_mutex_init(&s.eth_write_mtx, NULL);
@@ -620,7 +867,6 @@ static void serve_eth_session_fd(int cfd, int eth_fd, const uint8_t client_mac[6
         if (type == ETH_MSG_BT_PKT) {
             if (len >= 20 && !__atomic_load_n(&s.p2p_active, __ATOMIC_ACQUIRE)
                     && (frame[ETH_HDR_LEN] >> 4) == 4) {
-                __atomic_fetch_add(&s.rx_bytes, (uint64_t)len, __ATOMIC_RELAXED);
                 rewrite_ipv4_addr(frame + ETH_HDR_LEN, len, 0, BT_TAP_IP, ETH_CLIENT_IP);
                 memcpy(frame, s.client_mac, 6);
                 memcpy(frame + 6, ETH_GW_MAC, 6);
@@ -629,39 +875,48 @@ static void serve_eth_session_fd(int cfd, int eth_fd, const uint8_t client_mac[6
             }
         } else if (type == ETH_MSG_SET_P2P) {
             uint8_t ok = 0;
-            if (len == 32 && memchr(frame + ETH_HDR_LEN, 0, 16)
+            int was_v6 = __atomic_load_n(&s.p2p_v6_active, __ATOMIC_ACQUIRE);
+            if ((len == 32 || len == 80) && memchr(frame + ETH_HDR_LEN, 0, 16)
                     && memchr(frame + ETH_HDR_LEN + 16, 0, 16)) {
-                char gw[16], iface[IFNAMSIZ];
+                char gw[16], iface[IFNAMSIZ], gw6[48];
                 memcpy(gw, frame + ETH_HDR_LEN, 16);
                 memcpy(iface, frame + ETH_HDR_LEN + 16, 16);
+                gw6[0] = '\0';
+                if (len == 80 && memchr(frame + ETH_HDR_LEN + 32, 0, 48)) {
+                    memcpy(gw6, frame + ETH_HDR_LEN + 32, 48);
+                    if (!is_valid_p2p_gateway6(gw6)) gw6[0] = '\0';
+                }
                 if (is_valid_p2p_gateway(gw) && is_valid_p2p_iface(iface)) {
                     __atomic_store_n(&s.p2p_active, 0, __ATOMIC_RELEASE);
-                    if (run_route_helper(route_script, "apply", gw, iface) == 0) {
+                    __atomic_store_n(&s.p2p_v6_active, 0, __ATOMIC_RELEASE);
+                    if (run_route_helper(route_script, "apply", gw, iface, gw6) == 0) {
                         __atomic_store_n(&s.p2p_active, 1, __ATOMIC_RELEASE);
                         ok = 1;
+                        if (route_v6_ready(route_script, gw6)) {
+                            __atomic_store_n(&s.p2p_v6_active, 1, __ATOMIC_RELEASE);
+                            eth_send_ra(&s, ALL_NODES_MAC, ALL_NODES_IP6, 1800);
+                        } else if (was_v6) {
+                            eth_send_ra(&s, ALL_NODES_MAC, ALL_NODES_IP6, 0);
+                        }
                     }
                 }
             }
             if (eth_send_ctrl(&s, ETH_MSG_SET_P2P, &ok, 1) < 0) break;
         } else if (type == ETH_MSG_CLEAR_P2P) {
+            int was_v6 = __atomic_exchange_n(&s.p2p_v6_active, 0, __ATOMIC_ACQ_REL);
             __atomic_store_n(&s.p2p_active, 0, __ATOMIC_RELEASE);
-            run_route_helper(route_script, "clear", NULL, NULL);
+            if (was_v6) {
+                eth_send_ra(&s, ALL_NODES_MAC, ALL_NODES_IP6, 0);
+            }
+            run_route_helper(route_script, "clear", NULL, NULL, NULL);
             uint8_t st = 0;
             if (eth_send_ctrl(&s, ETH_MSG_SET_P2P, &st, 1) < 0) break;
-        } else if (type == ETH_MSG_STATS) {
-            uint64_t rx = __atomic_load_n(&s.rx_bytes, __ATOMIC_RELAXED);
-            uint64_t tx = __atomic_load_n(&s.tx_bytes, __ATOMIC_RELAXED);
-            uint8_t stats[16];
-            for (int i = 0; i < 8; i++) {
-                stats[i] = (uint8_t)(rx >> (56 - i * 8));
-                stats[8 + i] = (uint8_t)(tx >> (56 - i * 8));
-            }
-            if (eth_send_ctrl(&s, ETH_MSG_STATS, stats, sizeof(stats)) < 0) break;
         }
     }
 
     __atomic_store_n(&s.stopping, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&s.p2p_active, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s.p2p_v6_active, 0, __ATOMIC_RELEASE);
     write_efd(g_client_stop_efd);
     shutdown(cfd, SHUT_RDWR);
     pthread_join(dp_tid, NULL);
@@ -669,7 +924,7 @@ static void serve_eth_session_fd(int cfd, int eth_fd, const uint8_t client_mac[6
     close(cfd);
     pthread_mutex_destroy(&s.cfd_write_mtx);
     pthread_mutex_destroy(&s.eth_write_mtx);
-    run_route_helper(route_script, "clear", NULL, NULL);
+    run_route_helper(route_script, "clear", NULL, NULL, NULL);
 }
 
 static void serve_client(int cfd, const char *route_script) {
@@ -723,7 +978,7 @@ int main(int argc, char **argv) {
     g_tun_fd = open_tun_dev("vdata0", IFF_TUN);
     if (g_tun_fd < 0) return 1;
 
-    if (run_route_helper(route_script, "init", NULL, NULL) < 0) return 1;
+    if (run_route_helper(route_script, "init", NULL, NULL, NULL) < 0) return 1;
 
     int lfd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (lfd < 0) {
@@ -774,7 +1029,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    run_route_helper(route_script, "clear", NULL, NULL);
+    run_route_helper(route_script, "clear", NULL, NULL, NULL);
     close(lfd);
     close(g_tun_fd);
     close(g_client_stop_efd);

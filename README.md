@@ -1,6 +1,6 @@
-# OneUI - ColorOS Connect (`v1.2.0`)
+# OneUI - ColorOS Connect (`v1.3.0`)
 
-将 OPPO / 一加原厂平板跨屏互联生态移植到 **Samsung Galaxy Tab S9 Wi-Fi（`SM-X710`）**（One UI 7 / Android 15，需 KernelSU 与 LSPosed）。
+将 OPPO / 一加原厂平板跨屏互联生态移植到 **Samsung Galaxy Tab S9 Wi-Fi（`SM-X710`）**（已验证环境：One UI 7 / Android 15，支持其他 Samsung One UI 7+ / Android 15+ 设备尝试，需 KernelSU 与 LSPosed）。
 
 所有兼容层均部署在平板端，**无需对配对的 OPPO / 一加手机做任何修改**，支持未改动的 ColorOS / OxygenOS 手机互联。
 
@@ -10,15 +10,16 @@
 
 - **设备发现与免扫码自动重连**：适配标准 Android GATT / RFCOMM、经典蓝牙链路加密与 MAC 缓存、Android 15 BLE 扫描限流防护，以及多设备切换支持。
 - **1080p 高清手机投屏**：解锁原厂高清投屏特性，支持在 WebUI 中实时切换 1080p / 720p，兼容原厂视频解码与触控反控。
-- **原生以太网通信共享（5G 网络共享）**：
+- **原生以太网通信共享（5G 网络共享，IPv4 + IPv6 双栈）**：
   - 在平板端完整实现 `VirtualComm` 与 `VirtualData` 控制面，并结合原生 `IFF_TAP` 接入系统以太网框架，使系统与应用识别为真实默认网络，可与第三方 VPN 共存。
-  - 优先使用 5 GHz Wi-Fi P2P 高速数据转发（事件驱动原生 C 网桥，零轮询低功耗），无 P2P 时自动回落至蓝牙 L2 通道。
+  - 优先使用 5 GHz Wi-Fi P2P 高速数据转发（事件驱动原生 C 网桥，零轮询低功耗），支持上游具备全局 IPv6 时的 `eth9` 双栈 NDP / NAT66 转发（无全局 IPv6 时自动回落纯 IPv4），无 P2P 时自动回落至蓝牙 L2 通道。
+  - **息屏自动省电降级**：息屏满 3 分钟且未在进行手机投屏或应用接力时，自动释放 Wi-Fi P2P 组并平滑回落至低功耗蓝牙通道保持通信共享不断连；亮屏后自动瞬间恢复 Wi-Fi P2P 高速通道。
 - **应用接力、照片同步与文件接收**：支持将手机端应用接力转为 One UI 通知，文件接收完成后自动跳转系统文件管理。
 - **账号状态与后台稳定**：修复后台休眠或瞬时 IPC 异常导致的假登出与广播异常，适配 OPPO 账号在三星设备上的环境校验。
 - **桌面入口、快捷设置磁贴与离线 WebUI**：
   - 桌面图标：**「跨屏互联」** 与 **「OPPO 账号」**；
   - 快捷设置磁贴：**「通信共享」** 与 **「手机投屏」**，连接手机时可直接从下拉面板一键开关，长按进入跨屏互联；
-  - 离线 KernelSU WebUI 管理面板，支持快速状态查看、分辨率/通知开关与日志导出。
+  - 离线 KernelSU WebUI 管理面板，支持快速状态查看、分辨率开关与日志导出。
 
 ---
 
@@ -26,23 +27,27 @@
 
 ```text
 .
-├── build.py                     # 构建 LSPosed 兼容层 APK（dist/TabS9-OplusCompat.apk）
-├── build_mac_module.py          # 打包 KernelSU 模块（dist/TabS9-OplusBluetooth-KSU.zip）
+├── build.py                     # 跨平台（Windows / Linux）构建 LSPosed 兼容层 APK
+├── build_mac_module.py          # 跨平台编译原生网桥并打包 KernelSU 模块
 ├── ksu_webroot/
 │   └── index.html               # 离线 KernelSU WebUI 管理面板
 ├── module/
 │   ├── AndroidManifest.xml      # 兼容层清单（入口、磁贴、服务与 Provider）
 │   ├── res/                     # 图标与文案资源
-│   └── src/                     # LSPosed 兼容层 Java 源码
+│   ├── src/                     # LSPosed 兼容层 Java 源码（纯 ASCII + \uXXXX）
+│   └── stubs/                   # 仅编译期使用的 libxposed API 102 最小存根
 ├── native/
-│   ├── tabs9_p2p_bridge.c       # 事件驱动原生 C 网桥（ETH2 TAP <-> P2P）
-│   └── p2p_route.sh             # 策略路由、NAT 转发与省电白名单脚本
+│   ├── customize.sh             # KernelSU 安装脚本（校验环境、主用户安装与清理）
+│   ├── tabs9_p2p_bridge.c       # 事件驱动原生 C 网桥（ETH2 TAP IPv4/IPv6 <-> P2P）
+│   └── p2p_route.sh             # IPv4/IPv6 策略路由、NAT 转发与守护脚本
 ├── oem_apks/
 │   ├── README.md                # 所需原厂组件版本与校验说明
 │   └── SHA256SUMS.txt           # 原厂 APK 校验和（仓库不分发原厂 APK）
 ├── tests/
-│   ├── bridge_session.c         # 原生网桥协议自测套件
-│   └── test_route.py            # 路由脚本单元测试
+│   ├── bridge_session.c         # 原生网桥协议自测套件（ARP/DHCP/BT/P2P IPv4+IPv6）
+│   ├── GatewayCommandsTest.java # 网关命令队列单元测试
+│   ├── test_install.py          # KernelSU 安装脚本单元测试
+│   └── test_route.py            # IPv4/IPv6 路由与回滚脚本单元测试
 ├── CHANGELOG.md
 ├── LICENSE
 └── README.md
@@ -64,30 +69,35 @@
 
 ---
 
-## 构建与安装
+## 构建与安装（支持 Windows 与 Linux）
+
+构建脚本会自动探测环境变量中的 `ANDROID_HOME` / `ANDROID_SDK_ROOT`、`JAVA_HOME`、`ANDROID_NDK_HOME`（或 SDK 内置 `ndk/`）以及最新 `build-tools`（API 35+），无需手动拼接 `.exe` / `.bat` 后缀。
 
 ### 1. 构建 LSPosed 兼容层 APK
 
-需要准备 Android SDK、`libxposed-api`（API 102）以及 ColorOS `oplus-framework.jar`：
-
-```bash
-python build.py \
-  --sdk <ANDROID_SDK> \
-  --api <path-to>/libxposed-api-102.jar \
-  --framework <path-to>/oplus-framework.jar
-```
-
-构建产物：`dist/TabS9-OplusCompat.apk`（如需指定 ODMF 依赖路径，可通过 `--odmf` 传入）。
+- **仅验证 Java / DEX 编译（无需原厂依赖文件）**：
+  仅需标准 Android SDK + JDK，使用内置 `module/stubs/` 即可编译验证：
+  ```bash
+  python3 build.py --compile-only
+  # Windows 可用 python build.py --compile-only（如未设置 ANDROID_HOME 可附加 --sdk <ANDROID_SDK>）
+  ```
+- **完整构建 APK**：
+  准备 Android SDK、`libxposed-api`（API 102，可放入 `libs/` 自动识别或通过 `--api` 指定）以及 ColorOS `oplus-framework.jar`：
+  ```bash
+  python3 build.py \
+    --sdk <ANDROID_SDK> \
+    --api <path-to>/libxposed-api-102.jar \
+    --framework <path-to>/oplus-framework.jar
+  ```
+  构建产物：`dist/TabS9-OplusCompat.apk`（如需指定 ODMF 依赖路径，可通过 `--odmf` 传入）。
 
 ### 2. 编译原生网桥并打包 KernelSU 模块
 
-使用 Android NDK 编译 `tabs9_p2p_bridge`，再运行打包脚本：
+`build_mac_module.py` 在 `native/tabs9_p2p_bridge` 缺失、落后于源码，或显式传入 `--compile-bridge` 时，会自动调用 Android NDK 交叉编译 `native/tabs9_p2p_bridge.c`（兼容 Windows 与 Linux 主机）：
 
 ```bash
-<ANDROID_NDK>/toolchains/llvm/prebuilt/<host>/bin/aarch64-linux-android35-clang \
-  -O2 -Wall -Wextra -Werror -o native/tabs9_p2p_bridge native/tabs9_p2p_bridge.c
-
-python build_mac_module.py
+python3 build_mac_module.py --compile-bridge
+# 如未自动探测到 NDK，可显式传入 --ndk <ANDROID_NDK>
 ```
 
 - 默认会校验并合入 `oem_apks/` 中的原厂 APK 与 `dist/TabS9-OplusCompat.apk`，生成一体化模块 **`dist/TabS9-OplusBluetooth-KSU.zip`**；
@@ -110,9 +120,14 @@ python build_mac_module.py
   adb push bridge_session /data/local/tmp/
   adb shell "chmod 755 /data/local/tmp/bridge_session && /data/local/tmp/bridge_session"
   ```
-- **路由脚本单元测试**（POSIX 环境）：
+- **路由与安装脚本单元测试**（POSIX 环境）：
   ```bash
   python3 -m unittest discover -s tests -p "test_*.py" -v
+  ```
+- **网关队列单元测试**：
+  ```bash
+  javac -d /tmp/gw_test module/src/GatewayCommands.java tests/GatewayCommandsTest.java
+  java -cp /tmp/gw_test local.tabs9.opluscompat.GatewayCommandsTest
   ```
 
 ---
@@ -120,7 +135,7 @@ python build_mac_module.py
 ## 已知边界与说明
 
 - 反向剪贴板（平板 → 手机）、通话共享与短信共享不在当前移植范围内。
-- 当前版本针对 Samsung Galaxy Tab S9 Android 15（One UI 7）适配；其他机型或系统大版本升级后需重新验证接口兼容性。
+- 当前版本针对 Samsung Galaxy Tab S9 Android 15（One UI 7）深度验证；已放宽机型与版本硬拦截，允许其他 Samsung One UI 7+（SDK >= 35）设备伴随日志提示尝试运行（其他机型或大版本升级后仍建议自行验证接口兼容性）。
 
 ---
 

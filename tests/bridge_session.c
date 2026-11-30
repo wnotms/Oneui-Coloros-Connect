@@ -1,4 +1,4 @@
-/* Regression test for native Ethernet (ETH2) handshake, ARP, DHCP, BT & P2P forwarding. */
+/* Regression test for native Ethernet (ETH2) handshake, ARP, DHCP, BT & P2P IPv4/IPv6 forwarding. */
 #define _GNU_SOURCE
 #define main bridge_main
 #include "../native/tabs9_p2p_bridge.c"
@@ -7,6 +7,14 @@
 
 static const uint8_t TEST_CLIENT_MAC[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
 static const uint8_t REMOTE_IP[4] = {223, 5, 5, 5};
+static const uint8_t TEST_CLIENT_IP6[16] = {
+    0xfd, 0x59, 0x7a, 0xb9, 0x00, 0x01, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x42
+};
+static const uint8_t REMOTE_IP6[16] = {
+    0x24, 0x00, 0x32, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01
+};
 
 struct eth_test_ctx {
     int cfd;
@@ -65,6 +73,7 @@ static void test_eth_session(int p2p_route_ok) {
     ctx.request[5] = 1400 & 0xFF;
     memcpy(ctx.request + 8, DEFAULT_DNS1, 4);
     memcpy(ctx.request + 12, DEFAULT_DNS2, 4);
+    memcpy(ctx.request + 16, DEFAULT_DNS6, 16);
 
     pthread_t thread;
     assert(pthread_create(&thread, NULL, run_eth_session, &ctx) == 0);
@@ -139,20 +148,26 @@ static void test_eth_session(int p2p_route_ok) {
     n = read(eth[1], rep, sizeof(rep));
     assert(n == ETH_HDR_LEN + 20 && memcmp(rep + ETH_HDR_LEN + 16, ETH_CLIENT_IP, 4) == 0);
 
-    /* 4. Switch to 5G P2P via ETH_MSG_SET_P2P */
-    uint8_t p2p_cmd[35];
+    /* 4. Switch to 5G P2P dual-stack (80-byte payload with IPv6 link-local gateway) */
+    uint8_t p2p_cmd[83];
     memset(p2p_cmd, 0, sizeof(p2p_cmd));
     p2p_cmd[0] = ETH_MSG_SET_P2P;
-    p2p_cmd[1] = 0; p2p_cmd[2] = 32;
+    p2p_cmd[1] = 0; p2p_cmd[2] = 80;
     strcpy((char *)(p2p_cmd + 3), "192.168.49.100");
     strcpy((char *)(p2p_cmd + 19), "p2p-wlan0-0");
+    strcpy((char *)(p2p_cmd + 35), "fe80::ecd3:b2ff:fe22:ee9e");
     assert(write_full(ctrl[0], p2p_cmd, sizeof(p2p_cmd)) == 0);
     assert(read_full(ctrl[0], chdr, 3) == 0 && chdr[0] == ETH_MSG_SET_P2P);
     assert(((chdr[1] << 8) | chdr[2]) == 1 && read_full(ctrl[0], cpay, 1) == 0);
     assert(cpay[0] == (p2p_route_ok ? 1 : 0));
 
     if (p2p_route_ok) {
-        /* 5. P2P TX & RX rewrite (10.250.1.2 <-> 10.250.0.2 via vdata0) */
+        /* 4b. Unsolicited IPv6 Router Advertisement emitted on eth9 when IPv6 activates */
+        n = read(eth[1], rep, sizeof(rep));
+        assert(n >= ETH_HDR_LEN + IPV6_HDR_LEN + 16);
+        assert(rep[12] == 0x86 && rep[13] == 0xDD && rep[ETH_HDR_LEN + IPV6_HDR_LEN] == 134);
+
+        /* 5. P2P TX & RX IPv4 rewrite (10.250.1.2 <-> 10.250.0.2 via vdata0) */
         assert(write(eth[1], eth_pkt, sizeof(eth_pkt)) == (ssize_t)sizeof(eth_pkt));
         uint8_t tun_pkt[20];
         assert(read(tun[1], tun_pkt, sizeof(tun_pkt)) == sizeof(tun_pkt));
@@ -164,12 +179,51 @@ static void test_eth_session(int p2p_route_ok) {
         n = read(eth[1], rep, sizeof(rep));
         assert(n == ETH_HDR_LEN + 20 && memcmp(rep + ETH_HDR_LEN + 16, ETH_CLIENT_IP, 4) == 0);
 
-        /* 6. ETH_MSG_STATS counters (2x20B RX, 2x20B TX) */
-        uint8_t stat_req[3] = {ETH_MSG_STATS, 0, 0};
-        assert(write_full(ctrl[0], stat_req, sizeof(stat_req)) == 0);
-        assert(read_full(ctrl[0], chdr, 3) == 0 && chdr[0] == ETH_MSG_STATS);
-        assert(((chdr[1] << 8) | chdr[2]) == 16 && read_full(ctrl[0], cpay, 16) == 0);
-        assert(cpay[7] == 40 && cpay[15] == 40);
+        /* 6. NDP Neighbor Solicitation for ETH_GW_LL -> Neighbor Advertisement */
+        uint8_t ns[ETH_HDR_LEN + IPV6_HDR_LEN + 24];
+        memset(ns, 0, sizeof(ns));
+        memcpy(ns, ETH_GW_MAC, 6);
+        memcpy(ns + 6, TEST_CLIENT_MAC, 6);
+        ns[12] = 0x86; ns[13] = 0xDD;
+        ns[ETH_HDR_LEN] = 0x60;
+        ns[ETH_HDR_LEN + 5] = 24;
+        ns[ETH_HDR_LEN + 6] = 58;
+        ns[ETH_HDR_LEN + 7] = 255;
+        memcpy(ns + ETH_HDR_LEN + 8, TEST_CLIENT_IP6, 16);
+        memcpy(ns + ETH_HDR_LEN + 24, ETH_GW_LL, 16);
+        ns[ETH_HDR_LEN + IPV6_HDR_LEN] = 135;
+        memcpy(ns + ETH_HDR_LEN + IPV6_HDR_LEN + 8, ETH_GW_LL, 16);
+        assert(write(eth[1], ns, sizeof(ns)) == (ssize_t)sizeof(ns));
+        n = read(eth[1], rep, sizeof(rep));
+        assert(n == ETH_HDR_LEN + IPV6_HDR_LEN + 32 && rep[ETH_HDR_LEN + IPV6_HDR_LEN] == 136);
+
+        /* 7. P2P TX & RX IPv6 rewrite (fd59:7ab9:1::42 <-> fd59:7ab9::2 via vdata0) */
+        uint8_t eth_pkt6[ETH_HDR_LEN + IPV6_HDR_LEN + 8];
+        memset(eth_pkt6, 0, sizeof(eth_pkt6));
+        memcpy(eth_pkt6, ETH_GW_MAC, 6);
+        memcpy(eth_pkt6 + 6, TEST_CLIENT_MAC, 6);
+        eth_pkt6[12] = 0x86; eth_pkt6[13] = 0xDD;
+        eth_pkt6[ETH_HDR_LEN] = 0x60;
+        eth_pkt6[ETH_HDR_LEN + 5] = 8;
+        eth_pkt6[ETH_HDR_LEN + 6] = 17;
+        eth_pkt6[ETH_HDR_LEN + 7] = 64;
+        memcpy(eth_pkt6 + ETH_HDR_LEN + 8, TEST_CLIENT_IP6, 16);
+        memcpy(eth_pkt6 + ETH_HDR_LEN + 24, REMOTE_IP6, 16);
+        eth_pkt6[ETH_HDR_LEN + IPV6_HDR_LEN + 5] = 8;
+        eth_pkt6[ETH_HDR_LEN + IPV6_HDR_LEN + 6] = 0x12;
+        eth_pkt6[ETH_HDR_LEN + IPV6_HDR_LEN + 7] = 0x34;
+        assert(write(eth[1], eth_pkt6, sizeof(eth_pkt6)) == (ssize_t)sizeof(eth_pkt6));
+
+        uint8_t tun_pkt6[IPV6_HDR_LEN + 8];
+        assert(read(tun[1], tun_pkt6, sizeof(tun_pkt6)) == sizeof(tun_pkt6));
+        assert(memcmp(tun_pkt6 + 8, VDATA_PEER_IP6, 16) == 0);
+
+        memcpy(tun_pkt6 + 8, REMOTE_IP6, 16);
+        memcpy(tun_pkt6 + 24, VDATA_PEER_IP6, 16);
+        assert(write(tun[1], tun_pkt6, sizeof(tun_pkt6)) == sizeof(tun_pkt6));
+        n = read(eth[1], rep, sizeof(rep));
+        assert(n == ETH_HDR_LEN + IPV6_HDR_LEN + 8);
+        assert(memcmp(rep + ETH_HDR_LEN + 24, TEST_CLIENT_IP6, 16) == 0);
     }
 
     shutdown(ctrl[0], SHUT_RDWR);
@@ -189,6 +243,6 @@ int main(void) {
     test_eth_session(0);
     test_eth_session(1);
     close(g_client_stop_efd);
-    puts("PASS Unix peer UID, ETH2 ARP/DHCP, BT & P2P rewrite, failed route refusal, and stats");
+    puts("PASS Unix peer UID, ETH2 ARP/DHCP, BT & P2P IPv4/IPv6 NDP & rewrite, and route refusal");
     return 0;
 }

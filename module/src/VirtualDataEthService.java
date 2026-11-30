@@ -28,6 +28,7 @@ import java.io.PrintWriter;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
@@ -54,6 +55,7 @@ public final class VirtualDataEthService extends Service {
     static final String EXTRA_MTU = "mtu";
     static final String EXTRA_P2P_GW = "p2p_gw";
     static final String EXTRA_P2P_IFACE = "p2p_iface";
+    static final String EXTRA_P2P_GW6 = "p2p_gw6";
 
     private static final UUID BT_NET_UUID = UUID.fromString("3DFE74AD-B327-C50D-C9D4-39D158639FD2");
     private static final int DEFAULT_MTU = 1400;
@@ -72,11 +74,12 @@ public final class VirtualDataEthService extends Service {
     }
 
     private static final class P2pTarget {
-        final String gw, iface, peer, id;
+        final String gw, iface, gw6, peer, id;
 
-        P2pTarget(String gw, String iface, String peer, String id) {
+        P2pTarget(String gw, String iface, String gw6, String peer, String id) {
             this.gw = gw;
             this.iface = iface;
+            this.gw6 = gw6;
             this.peer = peer;
             this.id = id;
         }
@@ -164,6 +167,7 @@ public final class VirtualDataEthService extends Service {
             applyP2pGateway(
                     intent.getStringExtra(EXTRA_P2P_GW),
                     intent.getStringExtra(EXTRA_P2P_IFACE),
+                    intent.getStringExtra(EXTRA_P2P_GW6),
                     intent.getStringExtra(EXTRA_BT_ADDR),
                     intent.getStringExtra(EXTRA_REQUEST_ID));
             return START_NOT_STICKY;
@@ -238,11 +242,12 @@ public final class VirtualDataEthService extends Service {
         notifyAll();
     }
 
-    private synchronized void applyP2pGateway(String gw, String iface, String peer, String id) {
+    private synchronized void applyP2pGateway(String gw, String iface, String gw6, String peer, String id) {
         boolean enable = CompatSupport.isValidP2pGateway(gw) && CompatSupport.isValidP2pIface(iface)
                 && !TextUtils.isEmpty(peer) && !TextUtils.isEmpty(id);
+        String cleanGw6 = CompatSupport.isValidP2pGateway6(gw6) ? CompatSupport.stripIpv6Zone(gw6) : "";
         EthSession current = session;
-        P2pTarget next = enable ? new P2pTarget(gw.trim(), iface.trim(), peer, id) : null;
+        P2pTarget next = enable ? new P2pTarget(gw.trim(), iface.trim(), cleanGw6, peer, id) : null;
         if (next == null && (TextUtils.isEmpty(id) || TextUtils.isEmpty(peer))) return;
         if (current == null || !current.peer.equalsIgnoreCase(peer)) {
             if (next == null && (pendingP2p == null || !pendingP2p.id.equals(id))) return;
@@ -264,7 +269,7 @@ public final class VirtualDataEthService extends Service {
         OutputStream out = current.out;
         ctlExecutor.execute(() -> {
             try {
-                byte[] payload = target == null ? null : encodeP2pPayload(target.gw, target.iface);
+                byte[] payload = target == null ? null : encodeP2pPayload(target.gw, target.iface, target.gw6);
                 synchronized (current.writeLock) {
                     if (out != current.out || !current.ready) return;
                     writeFrame(out, target == null ? ETH_MSG_CLEAR_P2P : ETH_MSG_SET_P2P,
@@ -297,6 +302,7 @@ public final class VirtualDataEthService extends Service {
                 DataInputStream in = new DataInputStream(new BufferedInputStream(sock.getInputStream(), 65536));
 
                 byte[][] dnsPair = resolveDnsPair(current.dns);
+                byte[] dns6 = resolveDns6(current.dns);
                 byte[] handshake = new byte[32];
                 handshake[0] = 'E';
                 handshake[1] = 'T';
@@ -306,6 +312,9 @@ public final class VirtualDataEthService extends Service {
                 handshake[5] = (byte) (current.mtu & 0xFF);
                 System.arraycopy(dnsPair[0], 0, handshake, 8, 4);
                 System.arraycopy(dnsPair[1], 0, handshake, 12, 4);
+                if (dns6 != null) {
+                    System.arraycopy(dns6, 0, handshake, 16, 16);
+                }
                 out.write(handshake);
                 out.flush();
 
@@ -563,13 +572,23 @@ public final class VirtualDataEthService extends Service {
         sendBroadcast(failure);
     }
 
-    private static byte[] encodeP2pPayload(String gw, String iface) throws IOException {
-        byte[] request = new byte[32];
+    private static byte[] encodeP2pPayload(String gw, String iface, String gw6) throws IOException {
         byte[] gwBytes = gw.getBytes(StandardCharsets.US_ASCII);
         byte[] ifaceBytes = iface.getBytes(StandardCharsets.US_ASCII);
         if (gwBytes.length >= 16 || ifaceBytes.length >= 16) {
             throw new IOException("Invalid P2P bridge parameters");
         }
+        if (!TextUtils.isEmpty(gw6)) {
+            byte[] gw6Bytes = gw6.getBytes(StandardCharsets.US_ASCII);
+            if (gw6Bytes.length < 48) {
+                byte[] request = new byte[80];
+                System.arraycopy(gwBytes, 0, request, 0, gwBytes.length);
+                System.arraycopy(ifaceBytes, 0, request, 16, ifaceBytes.length);
+                System.arraycopy(gw6Bytes, 0, request, 32, gw6Bytes.length);
+                return request;
+            }
+        }
+        byte[] request = new byte[32];
         System.arraycopy(gwBytes, 0, request, 0, gwBytes.length);
         System.arraycopy(ifaceBytes, 0, request, 16, ifaceBytes.length);
         return request;
@@ -588,6 +607,34 @@ public final class VirtualDataEthService extends Service {
             }
         }
         return new byte[][]{dns1, dns2};
+    }
+
+    private static byte[] resolveDns6(String[] dnsList) {
+        if (dnsList == null) return null;
+        for (String raw : dnsList) {
+            byte[] ip = parsePublicIpv6(raw);
+            if (ip != null) return ip;
+        }
+        return null;
+    }
+
+    private static byte[] parsePublicIpv6(String raw) {
+        String clean = CompatSupport.stripIpv6Zone(raw);
+        if (clean.isEmpty() || !clean.contains(":")) return null;
+        try {
+            InetAddress addr = InetAddress.getByName(clean);
+            if (!(addr instanceof Inet6Address)) return null;
+            if (addr.isAnyLocalAddress() || addr.isLoopbackAddress()
+                    || addr.isLinkLocalAddress() || addr.isMulticastAddress()
+                    || addr.isSiteLocalAddress()) {
+                return null;
+            }
+            byte[] b = addr.getAddress();
+            if ((b[0] & 0xFE) == 0xFC) return null; // ULA fc00::/7
+            return b;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private static byte[] parsePublicIpv4(String raw) {

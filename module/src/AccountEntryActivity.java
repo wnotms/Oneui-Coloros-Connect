@@ -27,7 +27,9 @@ public final class AccountEntryActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         if (!trustedAccountInstalled()) {
-            Toast.makeText(this, "请安装模块适配的原厂 OPPO 账号组件 CN_9.9.401", Toast.LENGTH_LONG).show();
+            Toast.makeText(this,
+                    "\u8bf7\u5b89\u88c5\u6a21\u5757\u9002\u914d\u7684\u539f\u5382 OPPO \u8d26\u53f7\u7ec4\u4ef6 CN_9.9.401",
+                    Toast.LENGTH_LONG).show();
             finish();
             return;
         }

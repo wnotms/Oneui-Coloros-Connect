@@ -65,25 +65,23 @@ final class AccountStabilityCompat {
         Class<?> tokenClass = Class.forName(
                 "com.platform.usercenter.account.ams.apis.beans.AcAccountToken", false, loader);
 
-        Field ctxField = innerClass.getDeclaredField("a");
+        Field ctxField = HookLookup.findDeclaredField(innerClass, "a", Context.class, false);
         Field accessTokenField = innerClass.getDeclaredField("j");
         Field ssoidField = innerClass.getDeclaredField("k");
         Field countryField = innerClass.getDeclaredField("l");
         Field deviceIdField = innerClass.getDeclaredField("m");
-        Field clientField = innerClass.getDeclaredField("n");
+        Field clientField = HookLookup.findDeclaredField(innerClass, "n", clientClass, false);
         Field lastInvalidField = innerClass.getDeclaredField("r");
-        ctxField.setAccessible(true);
         accessTokenField.setAccessible(true);
         ssoidField.setAccessible(true);
         countryField.setAccessible(true);
         deviceIdField.setAccessible(true);
-        clientField.setAccessible(true);
         lastInvalidField.setAccessible(true);
 
         Method isLogin = innerClass.getDeclaredMethod("h");
         Method isReady = innerClass.getDeclaredMethod("i", boolean.class);
         Method notifyInitDone = innerClass.getDeclaredMethod("j", boolean.class);
-        Method getService = serviceClass.getDeclaredMethod("d", Context.class);
+        Method getService = HookLookup.findDeclaredMethod(serviceClass, "d", serviceClass, Context.class);
         Method notifyReady = serviceClass.getDeclaredMethod("k");
         Method getAccountToken = clientClass.getMethod("getAccountToken");
         Method isSuccess = responseClass.getMethod("isSuccess");
@@ -184,8 +182,7 @@ final class AccountStabilityCompat {
     private void guardAccountDbHandler(LinkerCompat module, ClassLoader loader)
             throws ReflectiveOperationException {
         Class<?> dbHandlerClass = Class.forName("com.oplus.ndsf.common.a", false, loader);
-        Field ctxField = dbHandlerClass.getDeclaredField("a");
-        ctxField.setAccessible(true);
+        Field ctxField = HookLookup.findDeclaredField(dbHandlerClass, "a", Context.class, false);
         Method onChange = dbHandlerClass.getDeclaredMethod("onChange", boolean.class, Uri.class);
 
         module.hook(onChange).intercept(chain -> {
@@ -218,12 +215,11 @@ final class AccountStabilityCompat {
     private void pinNdsfAndWatchBinder(LinkerCompat module, ClassLoader loader)
             throws ReflectiveOperationException {
         Class<?> proxyClass = Class.forName("com.oplus.ndsf.client.AccountProxy", false, loader);
-        Field proxyCtxField = proxyClass.getDeclaredField("a");
-        proxyCtxField.setAccessible(true);
+        Field proxyCtxField = HookLookup.findDeclaredField(proxyClass, "a", Context.class, false);
         Method getUtil = proxyClass.getDeclaredMethod("a");
 
         Class<?> acctManagerClass = Class.forName("i9.h", false, loader);
-        Method refreshAccount = acctManagerClass.getDeclaredMethod("G", boolean.class);
+        Method refreshAccount = HookLookup.findDeclaredMethod(acctManagerClass, "G", null, boolean.class);
 
         module.hook(getUtil).intercept(chain -> {
             Object proxy = chain.getThisObject();
@@ -301,12 +297,11 @@ final class AccountStabilityCompat {
         Class<?> acctWrapperClass = Class.forName("i9.b", false, loader);
         Class<?> acctManagerClass = Class.forName("i9.h", false, loader);
 
-        Method getAccount = senselessClass.getDeclaredMethod("i");
+        Method getAccount = HookLookup.findDeclaredMethod(senselessClass, "i", acctWrapperClass);
         Method startSenselessAdv = senselessClass.getDeclaredMethod("p", String.class);
         Method isAccountLogin = acctWrapperClass.getDeclaredMethod("g");
-        Field implField = acctWrapperClass.getDeclaredField("a");
-        implField.setAccessible(true);
-        Method refreshAccount = acctManagerClass.getDeclaredMethod("G", boolean.class);
+        Field implField = HookLookup.findDeclaredField(acctWrapperClass, "a", acctManagerClass, false);
+        Method refreshAccount = HookLookup.findDeclaredMethod(acctManagerClass, "G", null, boolean.class);
 
         module.hook(acctManagerClass.getDeclaredConstructor()).intercept(chain -> {
             Object result = chain.proceed();

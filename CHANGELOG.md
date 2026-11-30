@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.3.0 (2026-11-30)
+
+### Features & Architecture
+- **Screen-Off Wi-Fi P2P Power-Saving Downgrade (`P2pChannelCoordinator`)**: After 3 minutes of screen-off while Communication Sharing is active (and no Screen Mirroring or App Relay session is running), automatically releases the Wi-Fi Direct group and seamlessly downgrades to the low-power Bluetooth RFCOMM channel so `eth9` stays connected with minimal standby drain; restores Wi-Fi P2P immediately upon screen-on.
+- **IPv6 Dual-Stack Communication Sharing (`tabs9_p2p_bridge.c`, `p2p_route.sh`, `VirtualDataEthService`, `P2pChannelCoordinator`)**:
+  - Added full IPv6 NDP (Router Solicitation/Advertisement with RDNSS & MTU, Neighbor Solicitation/Advertisement) and ULA `fd59:7ab9:1::/64` <-> `vdata0` `fd59:7ab9::2` translation with incremental TCP/UDP/ICMPv6 checksum updates in `native/tabs9_p2p_bridge.c`.
+  - Added transactional IPv6 policy routing (`table 250`) and `ip6tables` NAT66 masquerade in `native/p2p_route.sh`, enabled only when the upstream P2P interface holds a global IPv6 address (gracefully falling back to IPv4-only without Happy Eyeballs stalls, and withdrawing the RA with `router_lifetime=0` on P2P clear/drop).
+  - Wired IPv6 DNS (`handshake[16..31]`), 80-byte `ETH_MSG_SET_P2P` (`gw4 + iface + gw6`), and `SlaveMasterIpv6Sync` (`msgId=209`) into the Java bridge.
+- **Modularized `VirtualCommBridge`**: Split the 1,400-line monolith into cohesive package-private components: `VirtualCommBridge` (OAF + DMTP/DcPackage/datashred protocol & ETH service lifecycle), `PadConnectVcommSync` (Settings/DataBus/UI & QS tile sync), and `P2pChannelCoordinator` (P2P transport, network callbacks & screen-off downgrade).
+- **Cross-Platform Windows & Linux Build Tooling (`build.py`, `build_mac_module.py`, `module/stubs/`)**:
+  - Auto-detects `ANDROID_HOME` / `ANDROID_SDK_ROOT`, `JAVA_HOME`, `ANDROID_NDK_HOME`, latest `build-tools` (35+), and OS-appropriate executable extensions on both Windows and Linux.
+  - Added a minimal compile-only `libxposed` API 102 stub (`module/stubs/`) and `build.py --compile-only` so anyone can verify Java/DEX compilation with only a standard Android SDK.
+  - Integrated automatic Android NDK compilation of `native/tabs9_p2p_bridge.c` directly into `build_mac_module.py` (`--compile-bridge` / auto-build when missing or stale).
+- **Broader Samsung Compatibility & Resilient Hook Lookup (`HookLookup`, `LinkerCompat`, `customize.sh`)**:
+  - Relaxed `SM-X710` / `SDK 35` hard-blocking to allow Samsung One UI 7+ (`SDK >= 35`) devices with a clear warning banner on untested models/SDKs (still rejecting `SDK < 35` and non-Samsung devices).
+  - Added `HookLookup` with fast-path exact-name lookup and unique-signature fallback for obfuscated OEM methods/fields.
+
+### Cleanup & Protocol
+- Removed deprecated `ETH_MSG_STATS` (`0x04`) and unused byte counters from `native/tabs9_p2p_bridge.c`.
+- Standardized module metadata (`name=OneUI - ColorOS Connect`, `author=wnotms`, `CN=OneUI-ColorOS-Connect`) and converted all Java source files to pure ASCII (`\uXXXX` escapes).
+- Expanded test coverage: IPv6 NDP & rewrite tests in `tests/bridge_session.c`, IPv6 dual-stack routing/rollback tests in `tests/test_route.py`, and relaxed device/SDK validation tests in `tests/test_install.py`.
+
 ## v1.2.0 (2026-11-30)
 
 - **Event-Driven Network & P2P Callbacks (`VirtualCommBridge`)**: Replaced steady-state 15s P2P polling and 30s Wi-Fi-off safety polling with `ConnectivityManager.NetworkCallback`, `WifiP2pManager` connection/state broadcasts, `WifiManager` state events, and `PadConnect` P2P state hooks. Steady-state and Wi-Fi-off Communication Sharing now incur zero periodic wakeups, while P2P upgrade and Bluetooth fallback react immediately to link changes.

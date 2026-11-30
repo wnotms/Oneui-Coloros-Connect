@@ -53,6 +53,8 @@ public final class VirtualDataControlReceiver extends BroadcastReceiver {
                             intent.getStringExtra(VirtualDataEthService.EXTRA_P2P_GW))
                     .putExtra(VirtualDataEthService.EXTRA_P2P_IFACE,
                             intent.getStringExtra(VirtualDataEthService.EXTRA_P2P_IFACE))
+                    .putExtra(VirtualDataEthService.EXTRA_P2P_GW6,
+                            intent.getStringExtra(VirtualDataEthService.EXTRA_P2P_GW6))
                     .putExtra(VirtualDataEthService.EXTRA_BT_ADDR,
                             intent.getStringExtra(VirtualDataEthService.EXTRA_BT_ADDR))
                     .putExtra(VirtualDataEthService.EXTRA_REQUEST_ID,

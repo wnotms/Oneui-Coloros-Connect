@@ -1,35 +1,18 @@
 package local.tabs9.opluscompat;
 
-import android.content.BroadcastReceiver;
 import android.content.ComponentName;
-import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
 import android.content.ServiceConnection;
-import android.net.ConnectivityManager;
-import android.net.Network;
-import android.net.NetworkCapabilities;
-import android.net.NetworkRequest;
-import android.net.wifi.WifiManager;
-import android.net.wifi.p2p.WifiP2pManager;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
-import android.os.SystemClock;
-import android.provider.Settings;
 import android.util.Log;
-import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.net.NetworkInterface;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
-import java.util.Enumeration;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executor;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
@@ -38,29 +21,25 @@ import java.util.function.IntConsumer;
  * Orchestrates the ColorOS VirtualComm (OAF app:virtualcomm:1.0) and VirtualData ("datashred")
  * control plane inside com.oplus.padconnect so Tab S9 can interoperate with an unmodified
  * OnePlus/OPPO phone for Communication Sharing (5G Network Sharing).
+ *
+ * UI/DataBus/QS-Tile synchronization is delegated to {@link PadConnectVcommSync} and
+ * Wi-Fi P2P / network / screen-off power-saving coordination to {@link P2pChannelCoordinator}.
  */
-final class VirtualCommBridge {
+final class VirtualCommBridge implements PadConnectVcommSync.Host, P2pChannelCoordinator.Host {
     private static final String TAG = "TabS9VComm";
     private static final String PREFS = "tabs9_vcomm_state";
-    private static final String KEY_SIM_LOAD = "VCOMM_SIM_LOAD_STATE";
-    private static final String KEY_SHARE_NET_SHORTCUT = "VCOMM_SHARE_NETWORK_SHORTCUT";
 
     private static final long[] RECONNECT_BACKOFF_MS = {3000L, 8000L, 20000L, 45000L, 60000L};
-    private static final long P2P_NEGOTIATING_CHECK_MS = 2500L;
-    private static final int MAX_P2P_NEGOTIATION_CHECKS = 6;
-    private static final long P2P_REQUEST_COOLDOWN_MS = 15000L;
-    private static final long P2P_CHANNEL_RETRY_MS = 10000L;
 
     private static final VirtualCommBridge INSTANCE = new VirtualCommBridge();
 
     private final HandlerThread workerThread;
     private final Handler worker;
+    private final PadConnectVcommSync uiSync;
+    private final P2pChannelCoordinator p2pCoord;
     private final AtomicInteger frameSerial = new AtomicInteger(1);
     private final AtomicInteger dcpSerial = new AtomicInteger(0);
     private final AtomicInteger dmtpAdditional = new AtomicInteger(1);
-    private final AtomicBoolean networkListenersRegistered = new AtomicBoolean();
-    private final AtomicBoolean bridgeReceiverRegistered = new AtomicBoolean();
-    private final AtomicBoolean tileReceiverRegistered = new AtomicBoolean();
     private final Object ethBindLock = new Object();
     private ServiceConnection ethBinding;
 
@@ -81,22 +60,8 @@ final class VirtualCommBridge {
     private volatile boolean datashredIdsLearned;
     private volatile int defaultDataSlotId = 0;
     private volatile boolean shareNetEnabled;
-    private volatile boolean lastPublishedSimLoad;
-    private Runnable pendingUseNetStatusPublish;
     private volatile String remoteP2pMac;
     private volatile String peerBtAddress;
-    private volatile boolean p2pRequestedByVcomm;
-    private volatile boolean p2pChannelRequested;
-    private volatile String activeP2pIface;
-    private volatile String activeLocalP2pMac;
-    private volatile String activeP2pGw;
-    private volatile long lastP2pRequestElapsed;
-    private volatile long p2pChannelRequestedElapsed;
-    private String gatewayRequestId;
-    private String requestedGateway;
-    private String requestedInterface;
-    private String requestedPeer;
-    private long bridgeRetryAfter;
 
     // Last received MasterSlaveNetworkInfoUpdate values
     private volatile String masterDataChannelAddr;
@@ -107,71 +72,6 @@ final class VirtualCommBridge {
 
     private short lastRecvDcpSerial = -1;
     private int reconnectAttempt = 0;
-    private int p2pNegotiationAttempts = 0;
-
-    private final Runnable p2pMonitorTask = this::evaluateP2pState;
-
-    private void evaluateP2pState() {
-        if (!shareNetEnabled || !oafConnected || !dataCtrlReady) {
-            p2pNegotiationAttempts = 0;
-            return;
-        }
-        String iface = CompatSupport.findActiveP2pIface(true);
-        long now = SystemClock.elapsedRealtime();
-        if (iface != null) {
-            activeP2pIface = iface;
-            if (p2pChannelRequested && activeP2pGw != null) {
-                // Steady state: rely purely on P2P/Wi-Fi/network callbacks (zero periodic polling).
-                p2pNegotiationAttempts = 0;
-                return;
-            }
-            if (now < bridgeRetryAfter) {
-                long waitMs = Math.max(500L, bridgeRetryAfter - now);
-                scheduleP2pEvaluation(waitMs);
-                return;
-            }
-            queryP2pGoMacAndSwitch(iface);
-            if (p2pNegotiationAttempts < MAX_P2P_NEGOTIATION_CHECKS) {
-                p2pNegotiationAttempts++;
-                scheduleP2pEvaluation(P2P_NEGOTIATING_CHECK_MS);
-            }
-            return;
-        }
-
-        handleP2pInterfaceLost();
-        if (!isWifiEnabled()) {
-            // Wi-Fi is off: wait passively for WIFI_STATE_CHANGED_ACTION (zero periodic polling).
-            p2pNegotiationAttempts = 0;
-            return;
-        }
-        if (now - lastP2pRequestElapsed > P2P_REQUEST_COOLDOWN_MS && p2pNegotiationAttempts == 0) {
-            lastP2pRequestElapsed = now;
-            requestHighSpeedP2p();
-        }
-        if (p2pNegotiationAttempts < MAX_P2P_NEGOTIATION_CHECKS) {
-            p2pNegotiationAttempts++;
-            scheduleP2pEvaluation(P2P_NEGOTIATING_CHECK_MS);
-        }
-    }
-
-    private void scheduleP2pEvaluation(long delayMs) {
-        worker.removeCallbacks(p2pMonitorTask);
-        if (delayMs <= 0L) {
-            worker.post(p2pMonitorTask);
-        } else {
-            worker.postDelayed(p2pMonitorTask, delayMs);
-        }
-    }
-
-    private void handleP2pInterfaceLost() {
-        if (!p2pChannelRequested && activeP2pGw == null) return;
-        Log.i(TAG, "Wi-Fi P2P interface disappeared; falling back to BT channel");
-        p2pChannelRequested = false;
-        activeP2pIface = null;
-        activeP2pGw = null;
-        dispatchP2pGateway("", "");
-        sendDataChannelControl(2, true, false);
-    }
 
     private final Runnable verifyFallbackTask = () -> {
         if (oafConnected && !handshakeDone) {
@@ -205,6 +105,8 @@ final class VirtualCommBridge {
         workerThread = new HandlerThread("TabS9-VirtualComm");
         workerThread.start();
         worker = new Handler(workerThread.getLooper());
+        uiSync = new PadConnectVcommSync(this, worker);
+        p2pCoord = new P2pChannelCoordinator(this, worker);
     }
 
     static VirtualCommBridge getInstance() {
@@ -214,11 +116,65 @@ final class VirtualCommBridge {
     void installInPadConnect(LinkerCompat module, ClassLoader loader) throws ReflectiveOperationException {
         this.appClassLoader = loader;
         VirtualCommOafXml.installInPadConnect(module, loader);
-        hookPadConnectVirtualCommApis(module, loader);
-        hookSettingsGlobalForVcomm(module);
+        uiSync.hookPadConnectVirtualCommApis(module, loader);
+        uiSync.hookSettingsGlobalForVcomm(module);
         hookPadConnectStartup(module, loader);
         Log.i(TAG, "Installed VirtualComm + VirtualData bridge in com.oplus.padconnect");
     }
+
+    // ==================== Host Implementations ====================
+
+    @Override
+    public Context getAppContext() {
+        return appContext;
+    }
+
+    @Override
+    public ClassLoader getAppClassLoader() {
+        return appClassLoader;
+    }
+
+    @Override
+    public String getPeerBtAddress() {
+        return peerBtAddress;
+    }
+
+    @Override
+    public boolean isOafConnected() {
+        return oafConnected;
+    }
+
+    @Override
+    public boolean isDataCtrlReady() {
+        return dataCtrlReady;
+    }
+
+    @Override
+    public boolean isReadyForSharing() {
+        return oafConnected && handshakeDone && peerDataShared;
+    }
+
+    @Override
+    public boolean isShareNetEnabled() {
+        return shareNetEnabled;
+    }
+
+    @Override
+    public boolean isP2pActive() {
+        return p2pCoord.isP2pActive();
+    }
+
+    @Override
+    public void publishTileState() {
+        uiSync.publishTileState();
+    }
+
+    @Override
+    public void triggerConnectSoon(long delayMs) {
+        scheduleBoundedReconnect(delayMs);
+    }
+
+    // ==================== PadConnect Lifecycle & Agent Binding ====================
 
     private void ensureAgentBound() {
         if (agentEnsureStarted != null && agentSendStatic != null) return;
@@ -267,7 +223,7 @@ final class VirtualCommBridge {
     private void hookPadConnectStartup(LinkerCompat module, ClassLoader loader) {
         try {
             Class<?> appClass = Class.forName("com.oplus.padconnect.PadConnectApplication", false, loader);
-            Field ctxField = appClass.getField("f");
+            Field ctxField = HookLookup.findField(appClass, "f", Context.class, true);
             module.hook(appClass.getDeclaredMethod("onCreate")).intercept(chain -> {
                 Object res = chain.proceed();
                 try {
@@ -299,7 +255,7 @@ final class VirtualCommBridge {
                     module.hook(m).intercept(chain -> {
                         Object res = chain.proceed();
                         boolean p2pUp = Boolean.TRUE.equals(chain.getArg(0));
-                        onPadConnectP2pStateChanged(p2pUp);
+                        p2pCoord.onPadConnectP2pStateChanged(p2pUp);
                         return res;
                     });
                 }
@@ -307,194 +263,18 @@ final class VirtualCommBridge {
         } catch (ReflectiveOperationException ignored) {}
     }
 
-    private void onPadConnectP2pStateChanged(boolean p2pUp) {
-        if (!shareNetEnabled || !oafConnected || !dataCtrlReady) return;
-        worker.post(() -> {
-            if (!shareNetEnabled || !oafConnected || !dataCtrlReady) return;
-            p2pNegotiationAttempts = 0;
-            scheduleP2pEvaluation(p2pUp ? 300L : 0L);
-        });
-    }
-
     private void initContext(Context ctx) {
         if (ctx == null) return;
         appContext = ctx.getApplicationContext();
         shareNetEnabled = false;
         appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putInt(KEY_SHARE_NET_SHORTCUT, 0).apply();
-        ensureNetworkEventListeners(appContext);
-        ensureBridgeFailedReceiver(appContext);
-        ensureTileCommandReceiver(appContext);
+                .edit().putInt(PadConnectVcommSync.KEY_SHARE_NET_SHORTCUT, 0).apply();
+        p2pCoord.initContext(appContext);
+        uiSync.ensureTileCommandReceiver(appContext);
         stopDataService();
-        publishTileState();
+        uiSync.publishTileState();
         scheduleBoundedReconnect(3000L);
         Log.i(TAG, "VirtualCommBridge initialized, shareNetEnabled=" + shareNetEnabled);
-    }
-
-    private void ensureTileCommandReceiver(Context ctx) {
-        if (!tileReceiverRegistered.compareAndSet(false, true)) return;
-        try {
-            IntentFilter filter = new IntentFilter();
-            filter.addAction(CommShareTileService.ACTION_VCOMM_TOGGLE);
-            filter.addAction(CommShareTileService.ACTION_VCOMM_SYNC_REQ);
-            ctx.registerReceiver(new BroadcastReceiver() {
-                @Override public void onReceive(Context context, Intent intent) {
-                    if (intent == null) return;
-                    String action = intent.getAction();
-                    if (CommShareTileService.ACTION_VCOMM_SYNC_REQ.equals(action)) {
-                        publishTileState();
-                        return;
-                    }
-                    if (CommShareTileService.ACTION_VCOMM_TOGGLE.equals(action)) {
-                        boolean target = intent.hasExtra(CommShareTileService.EXTRA_ENABLE)
-                                ? intent.getBooleanExtra(CommShareTileService.EXTRA_ENABLE, !shareNetEnabled)
-                                : !shareNetEnabled;
-                        if (target && (!oafConnected || !handshakeDone || !peerDataShared)) {
-                            Log.i(TAG, "QS tile toggle ON ignored: phone not ready for Communication Sharing");
-                            if (!oafConnected) triggerConnectSoon(100L);
-                            publishTileState();
-                            return;
-                        }
-                        onUserToggleShareNetwork(target, false);
-                        notifyPadConnectDeviceCardUpdate();
-                    }
-                }
-            }, filter, "com.oplus.permission.safe.CONNECTIVITY", null, Context.RECEIVER_EXPORTED);
-        } catch (Throwable error) {
-            tileReceiverRegistered.set(false);
-            Log.w(TAG, "Could not register QS tile command receiver", error);
-        }
-    }
-
-    private void publishTileState() {
-        Context ctx = appContext;
-        if (ctx == null) return;
-        try {
-            Intent state = new Intent(CommShareTileService.ACTION_VCOMM_STATE);
-            state.setComponent(new ComponentName(
-                    "local.tabs9.opluscompat", "local.tabs9.opluscompat.VirtualDataControlReceiver"));
-            boolean ready = oafConnected && handshakeDone && peerDataShared;
-            boolean p2p = activeP2pGw != null && !activeP2pGw.isEmpty();
-            state.putExtra(CommShareTileService.EXTRA_OAF_CONNECTED, oafConnected);
-            state.putExtra(CommShareTileService.EXTRA_READY, ready);
-            state.putExtra(CommShareTileService.EXTRA_SHARING, shareNetEnabled);
-            state.putExtra(CommShareTileService.EXTRA_P2P, p2p);
-            ctx.sendBroadcast(state);
-        } catch (Throwable error) {
-            Log.w(TAG, "Could not publish VirtualComm state to QS tile", error);
-        }
-    }
-
-    private void ensureBridgeFailedReceiver(Context ctx) {
-        if (!bridgeReceiverRegistered.compareAndSet(false, true)) return;
-        try {
-            ctx.registerReceiver(new BroadcastReceiver() {
-                @Override public void onReceive(Context context, Intent intent) {
-                    if (intent == null) return;
-                    String id = intent.getStringExtra(VirtualDataEthService.EXTRA_REQUEST_ID);
-                    worker.post(() -> {
-                        if (id == null || !id.equals(gatewayRequestId) || !shareNetEnabled || !oafConnected) return;
-                        bridgeRetryAfter = SystemClock.elapsedRealtime() + 30000L;
-                        p2pNegotiationAttempts = 0;
-                        p2pChannelRequested = false;
-                        activeP2pGw = null;
-                        dispatchP2pGateway("", "");
-                        sendShareConfirmAndRequestChannel(2);
-                        scheduleP2pEvaluation(30500L);
-                    });
-                }
-            }, new IntentFilter(VirtualDataEthService.ACTION_BRIDGE_FAILED),
-                    "local.tabs9.opluscompat.permission.BRIDGE_STATUS", null, Context.RECEIVER_EXPORTED);
-        } catch (Throwable error) {
-            bridgeReceiverRegistered.set(false);
-            Log.w(TAG, "Could not register bridge failure receiver", error);
-        }
-    }
-
-    private void ensureNetworkEventListeners(Context ctx) {
-        if (!networkListenersRegistered.compareAndSet(false, true)) return;
-        try {
-            IntentFilter filter = new IntentFilter();
-            filter.addAction(WifiManager.WIFI_STATE_CHANGED_ACTION);
-            filter.addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION);
-            filter.addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION);
-            ctx.registerReceiver(new BroadcastReceiver() {
-                @Override public void onReceive(Context c, Intent intent) {
-                    if (intent == null) return;
-                    String action = intent.getAction();
-                    if (WifiManager.WIFI_STATE_CHANGED_ACTION.equals(action)) {
-                        int state = intent.getIntExtra(WifiManager.EXTRA_WIFI_STATE, WifiManager.WIFI_STATE_UNKNOWN);
-                        if (state == WifiManager.WIFI_STATE_ENABLED) {
-                            worker.post(() -> {
-                                if (oafConnected && dataCtrlReady) {
-                                    sendRemoteConfigStatusUpdate();
-                                    if (shareNetEnabled) {
-                                        bridgeRetryAfter = 0L;
-                                        Log.i(TAG, "Wi-Fi turned ON while sharing; resuming high-speed P2P flow");
-                                        startHighSpeedP2pFlow();
-                                    }
-                                }
-                            });
-                        } else if (state == WifiManager.WIFI_STATE_DISABLED
-                                || state == WifiManager.WIFI_STATE_DISABLING) {
-                            worker.post(() -> {
-                                worker.removeCallbacks(p2pMonitorTask);
-                                p2pNegotiationAttempts = 0;
-                                if (oafConnected && dataCtrlReady) {
-                                    handleP2pInterfaceLost();
-                                    sendRemoteConfigStatusUpdate();
-                                }
-                            });
-                        }
-                    } else if (WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION.equals(action)
-                            || WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION.equals(action)) {
-                        worker.post(() -> {
-                            if (!shareNetEnabled || !oafConnected || !dataCtrlReady) return;
-                            p2pNegotiationAttempts = 0;
-                            scheduleP2pEvaluation(150L);
-                        });
-                    }
-                }
-            }, filter, Context.RECEIVER_EXPORTED);
-        } catch (Throwable error) {
-            networkListenersRegistered.set(false);
-            Log.w(TAG, "Could not register Wi-Fi/P2P state receiver", error);
-            return;
-        }
-
-        // Event-driven ConnectivityManager callbacks avoid background polling for network changes.
-        try {
-            ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
-            if (cm != null) {
-                NetworkRequest netReq = new NetworkRequest.Builder()
-                        .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                        .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
-                        .build();
-                cm.registerNetworkCallback(netReq, new ConnectivityManager.NetworkCallback() {
-                    @Override public void onAvailable(Network network) {
-                        onConnectivityNetworkEvent();
-                    }
-
-                    @Override public void onLost(Network network) {
-                        onConnectivityNetworkEvent();
-                    }
-                }, worker);
-            }
-        } catch (Throwable error) {
-            Log.w(TAG, "Could not register ConnectivityManager network callback", error);
-        }
-    }
-
-    private void onConnectivityNetworkEvent() {
-        if (!shareNetEnabled || !oafConnected || !dataCtrlReady) return;
-        if (p2pChannelRequested && activeP2pGw != null) {
-            if (CompatSupport.findActiveP2pIface(true) == null) {
-                handleP2pInterfaceLost();
-            }
-            return;
-        }
-        p2pNegotiationAttempts = 0;
-        scheduleP2pEvaluation(200L);
     }
 
     private void scheduleBoundedReconnect(long initialDelayMs) {
@@ -506,100 +286,33 @@ final class VirtualCommBridge {
         });
     }
 
-    void triggerConnectSoon(long delayMs) {
-        scheduleBoundedReconnect(delayMs);
-    }
-
-    private void hookPadConnectVirtualCommApis(LinkerCompat module, ClassLoader loader)
-            throws ReflectiveOperationException {
-        // Keep SystemUtils.h() false because it gates the separate com.oplus.wirelesssettings
-        // settings activity which does not exist on Samsung One UI.
-        Class<?> systemUtils = Class.forName("com.oplus.sdp.ub.i0", false, loader);
-        Method isVcommSettingsSupported = systemUtils.getDeclaredMethod("h", Context.class);
-        if (isVcommSettingsSupported.getReturnType() == boolean.class) {
-            module.hook(isVcommSettingsSupported).intercept(chain -> false);
-        }
-
-        // Enable OplusTelephonyManager.isVirtualCommSupport() so PadConnect's device card
-        // renders the "Use Phone Network" button once VCOMM_SIM_LOAD_STATE == 1.
-        Class<?> telephony = Class.forName("android.telephony.OplusTelephonyManager", false, loader);
-        Class<?> callback = Class.forName("android.telephony.TelephonyCallbackExt", false, loader);
-        module.hookClassInitializer(telephony).intercept(chain -> null);
-        module.hook(telephony.getDeclaredConstructor(Context.class)).intercept(chain -> null);
-        module.hook(telephony.getDeclaredMethod("isVirtualCommSupport")).intercept(chain -> true);
-        module.hook(telephony.getDeclaredMethod("getVirtualCommState")).intercept(chain -> null);
-        module.hook(telephony.getDeclaredMethod("registerTelephonyCallbackExt", int.class, Executor.class, callback))
-                .intercept(chain -> false);
-        module.hook(telephony.getDeclaredMethod("unregisterTelephonyCallbackExt", int.class, callback))
-                .intercept(chain -> false);
-    }
-
-    private void hookSettingsGlobalForVcomm(LinkerCompat module) throws ReflectiveOperationException {
-        Method getIntDef = Settings.Global.class.getMethod(
-                "getInt", ContentResolver.class, String.class, int.class);
-        module.hook(getIntDef).intercept(chain -> {
-            String key = (String) chain.getArg(1);
-            if (KEY_SIM_LOAD.equals(key)) {
-                return (handshakeDone && peerDataShared) ? 1 : 0;
-            }
-            if (KEY_SHARE_NET_SHORTCUT.equals(key)) {
-                return shareNetEnabled ? 1 : 0;
-            }
-            return chain.proceed();
-        });
-
-        Method putInt = Settings.Global.class.getMethod(
-                "putInt", ContentResolver.class, String.class, int.class);
-        module.hook(putInt).intercept(chain -> {
-            String key = (String) chain.getArg(1);
-            if (!KEY_SHARE_NET_SHORTCUT.equals(key) && !KEY_SIM_LOAD.equals(key)) {
-                return chain.proceed();
-            }
-            int val = (int) chain.getArg(2);
-            if (KEY_SHARE_NET_SHORTCUT.equals(key)) {
-                onUserToggleShareNetwork(val == 1);
-            }
-            return true;
-        });
-    }
-
-    private void onUserToggleShareNetwork(boolean enabled) {
-        onUserToggleShareNetwork(enabled, true);
-    }
-
-    private void onUserToggleShareNetwork(boolean enabled, boolean fromForegroundUi) {
+    @Override
+    public void onUserToggleShareNetwork(boolean enabled, boolean fromForegroundUi) {
         Log.i(TAG, "User toggled Use Phone Network -> " + enabled + " (fgUi=" + fromForegroundUi + ")");
         shareNetEnabled = enabled;
         Context ctx = appContext;
         if (ctx != null) {
             ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                    .edit().putInt(KEY_SHARE_NET_SHORTCUT, enabled ? 1 : 0).apply();
+                    .edit().putInt(PadConnectVcommSync.KEY_SHARE_NET_SHORTCUT, enabled ? 1 : 0).apply();
         }
-        publishTileState();
-        syncPadConnectUseNetStatus(enabled);
+        uiSync.publishTileState();
+        uiSync.syncUseNetStatus(enabled);
         worker.post(() -> {
-            bridgeRetryAfter = 0L;
+            p2pCoord.resetRetryBackoff();
             if (!oafConnected) {
                 if (enabled) triggerConnectSoon(100L);
                 else stopDataService();
-                publishTileState();
+                uiSync.publishTileState();
                 return;
             }
             if (dataCtrlReady) {
                 sendRemoteConfigStatusUpdate();
                 if (enabled) {
-                    p2pChannelRequested = false;
-                    activeP2pGw = null;
                     sendShareConfirmAndRequestChannel(2);
                     scheduleDataStart(250L, fromForegroundUi);
-                    startHighSpeedP2pFlow();
+                    p2pCoord.onSharingStarted();
                 } else {
-                    worker.removeCallbacks(p2pMonitorTask);
-                    boolean hadP2p = p2pChannelRequested || activeP2pGw != null;
-                    p2pChannelRequested = false;
-                    activeP2pGw = null;
-                    activeP2pIface = null;
-                    dispatchP2pGateway("", "");
+                    boolean hadP2p = p2pCoord.stopAndReleaseForUserOff();
                     stopDataService();
                     if (hadP2p) {
                         sendDataChannelControl(1, false, true);
@@ -607,69 +320,18 @@ final class VirtualCommBridge {
                     sendDataChannelControl(2, false, true);
                     sendDatashredPublish((short) 206, new byte[0]);
                     sendShareDataChange(false, "user_off");
-                    releaseHighSpeedP2pIfOwned();
+                    p2pCoord.releaseHighSpeedP2pIfOwned();
                 }
             } else if (!enabled) {
-                worker.removeCallbacks(p2pMonitorTask);
-                dispatchP2pGateway("", "");
+                p2pCoord.stopAndReleaseForUserOff();
                 stopDataService();
-                releaseHighSpeedP2pIfOwned();
+                p2pCoord.releaseHighSpeedP2pIfOwned();
             }
-            publishTileState();
+            uiSync.publishTileState();
         });
     }
 
-    private void sendPadConnectLocalBroadcast(String action) {
-        Context ctx = appContext;
-        ClassLoader cl = appClassLoader;
-        if (ctx == null || cl == null || action == null) return;
-        try {
-            Class<?> lbm = Class.forName("com.oplus.sdp.g1.a", false, cl);
-            Object inst = lbm.getMethod("a", Context.class).invoke(null, ctx);
-            lbm.getMethod("c", Intent.class).invoke(inst, new Intent(action));
-        } catch (Throwable ignored) {}
-    }
-
-    private void publishPadConnectDataBus(String methodName, String value) {
-        ClassLoader cl = appClassLoader;
-        if (cl == null) return;
-        try {
-            Class<?> pubCls = Class.forName("com.oplus.sdp.ra.p", false, cl);
-            Object pub = pubCls.getMethod("e").invoke(null);
-            if (pub != null) {
-                pubCls.getMethod(methodName, String.class).invoke(pub, value);
-                Log.i(TAG, "Published PadConnect DataBus " + methodName + "(" + value + ")");
-            }
-        } catch (Throwable error) {
-            Log.w(TAG, "Failed to publish PadConnect DataBus " + methodName + "(" + value + ")", error);
-        }
-    }
-
-    private void syncPadConnectUseNetStatus(boolean enabled) {
-        // Mirror stock SettingsObserver (com.oplus.sdp.ub.f0) behavior for VCOMM_SHARE_NETWORK_SHORTCUT:
-        // update PadConnect card UI and publish PadUsePhoneNetStatus to the paired phone via DataBus.
-        sendPadConnectLocalBroadcast("bd_update_device_card_use_net");
-        String value = enabled ? "1" : "0";
-        worker.post(() -> {
-            if (pendingUseNetStatusPublish != null) {
-                worker.removeCallbacks(pendingUseNetStatusPublish);
-            }
-            pendingUseNetStatusPublish = () -> publishPadConnectDataBus("i", value);
-            worker.postDelayed(pendingUseNetStatusPublish, 50L);
-        });
-    }
-
-    private void syncPadConnectSimLoadState() {
-        boolean simLoad = handshakeDone && peerDataShared;
-        if (simLoad == lastPublishedSimLoad) return;
-        lastPublishedSimLoad = simLoad;
-        sendPadConnectLocalBroadcast("use_net_enable_status");
-        publishPadConnectDataBus("h", simLoad ? "1" : "0");
-    }
-
-    private void notifyPadConnectDeviceCardUpdate() {
-        sendPadConnectLocalBroadcast("bd_update_device");
-    }
+    // ==================== VirtualDataEthService Lifecycle ====================
 
     private void scheduleDataStart(long delayMs, boolean fromForegroundUi) {
         worker.postDelayed(() -> {
@@ -711,10 +373,7 @@ final class VirtualCommBridge {
             }
             intent.putExtra(VirtualDataEthService.EXTRA_MTU, mtu);
             ctx.sendBroadcast(intent);
-            if (gatewayRequestId != null && peerBtAddress.equalsIgnoreCase(requestedPeer)
-                    && activeP2pGw != null && activeP2pIface != null) {
-                dispatchP2pGateway(activeP2pGw, activeP2pIface);
-            }
+            p2pCoord.redispatchActiveGatewayIfMatches(peerBtAddress);
             Log.i(TAG, "Dispatched START to VirtualDataControlReceiver btAddr=" + peerBtAddress + " mtu=" + mtu);
         }, delayMs);
     }
@@ -782,204 +441,7 @@ final class VirtualCommBridge {
         Log.i(TAG, "Dispatched STOP to VirtualDataControlReceiver");
     }
 
-    private void dispatchP2pGateway(String gwIp, String iface) {
-        Context ctx = appContext;
-        if (ctx == null) return;
-        String peer = peerBtAddress;
-        String id = gatewayRequestId;
-        if (gwIp == null || gwIp.isEmpty()) {
-            peer = requestedPeer;
-            gatewayRequestId = null;
-        } else {
-            if (id == null || !gwIp.equals(requestedGateway) || !iface.equals(requestedInterface)
-                    || peer == null || !peer.equalsIgnoreCase(requestedPeer)) {
-                id = java.util.UUID.randomUUID().toString();
-            }
-            gatewayRequestId = id;
-        }
-        requestedPeer = gatewayRequestId == null ? null : peer;
-        requestedGateway = gwIp;
-        requestedInterface = iface;
-        Intent intent = new Intent(VirtualDataEthService.ACTION_SET_P2P_GW);
-        intent.putExtra(VirtualDataEthService.EXTRA_BT_ADDR, peer);
-        intent.putExtra(VirtualDataEthService.EXTRA_REQUEST_ID, id);
-        intent.setComponent(new ComponentName(
-                "local.tabs9.opluscompat", "local.tabs9.opluscompat.VirtualDataControlReceiver"));
-        intent.putExtra(VirtualDataEthService.EXTRA_P2P_GW, gwIp != null ? gwIp : "");
-        intent.putExtra(VirtualDataEthService.EXTRA_P2P_IFACE, iface != null ? iface : "");
-        ctx.sendBroadcast(intent);
-        Log.i(TAG, "Dispatched P2P_GW gw=" + gwIp + " iface=" + iface);
-        publishTileState();
-    }
-
-    private boolean isWifiEnabled() {
-        Context ctx = appContext;
-        if (ctx == null) return false;
-        try {
-            WifiManager wm = (WifiManager) ctx.getSystemService(Context.WIFI_SERVICE);
-            return wm != null && wm.isWifiEnabled();
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private void requestHighSpeedP2p() {
-        ClassLoader cl = appClassLoader;
-        if (cl == null) return;
-        try {
-            Class<?> connSvcCls = Class.forName(
-                    "com.oplus.pantaconnect.sdk.connectionservice.connection.ConnectionService", false, cl);
-            Object connSvc = connSvcCls.getMethod("create").invoke(null);
-            CompletableFuture<?> fut = (CompletableFuture<?>) connSvcCls.getMethod("getAvailableDevices").invoke(connSvc);
-            fut.thenAccept(obj -> worker.post(() -> {
-                if (!shareNetEnabled || !(obj instanceof List)) return;
-                try {
-                    Object phone = findConnectedPhoneDevice((List<?>) obj, cl);
-                    if (phone == null) {
-                        Log.w(TAG, "requestHighSpeedP2p: no connected PHONE DisplayDevice");
-                        return;
-                    }
-                    List<?> types = (List<?>) phone.getClass().getMethod("getConnectedTypes").invoke(phone);
-                    Class<?> connTypeCls = Class.forName("com.oplus.pantaconnect.sdk.connection.ConnectionType", false, cl);
-                    Object p2pEnum = Enum.valueOf((Class<Enum>) connTypeCls, "P2P");
-                    if (types != null && types.contains(p2pEnum)) {
-                        Log.i(TAG, "requestHighSpeedP2p: P2P already connected");
-                        return;
-                    }
-                    Class<?> chTypeCls = Class.forName(
-                            "com.oplus.pantaconnect.sdk.connectionservice.connection.ChannelType", false, cl);
-                    Object logicalEnum = Enum.valueOf((Class<Enum>) chTypeCls, "CHANNEL_TYPE_LOGICAL");
-                    Class<?> extArgsCls = Class.forName(
-                            "com.oplus.pantaconnect.sdk.connectionservice.connection.OptionExtensionArgs", false, cl);
-                    Object extArgs = extArgsCls.getConstructor(Boolean.class).newInstance(Boolean.FALSE);
-                    Class<?> optsCls = Class.forName(
-                            "com.oplus.pantaconnect.sdk.connectionservice.connection.GlobalDeviceConnectOptions", false, cl);
-                    Constructor<?> optsCtor = optsCls.getConstructor(connTypeCls, chTypeCls, extArgsCls);
-                    Object opts = optsCtor.newInstance(p2pEnum, logicalEnum, extArgs);
-
-                    Class<?> wrapperCls = Class.forName("com.oplus.sdp.ta.i", false, cl);
-                    Object wrapper = wrapperCls.getMethod("g").invoke(null);
-                    Class<?> devCls = Class.forName(
-                            "com.oplus.pantaconnect.sdk.connectionservice.connection.DisplayDevice", false, cl);
-                    wrapperCls.getMethod("d", devCls, optsCls).invoke(wrapper, phone, opts);
-                    p2pRequestedByVcomm = true;
-                    Log.i(TAG, "Requested high-speed Wi-Fi P2P connection via PantaConnect SDK");
-                } catch (Throwable error) {
-                    Log.w(TAG, "requestHighSpeedP2p failed", error);
-                }
-            }));
-        } catch (Throwable error) {
-            Log.w(TAG, "Could not query DisplayDevice for high-speed P2P", error);
-        }
-    }
-
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private void releaseHighSpeedP2pIfOwned() {
-        if (!p2pRequestedByVcomm) return;
-        p2pRequestedByVcomm = false;
-        ClassLoader cl = appClassLoader;
-        if (cl == null) return;
-        try {
-            Class<?> globalCls = Class.forName("com.oplus.sdp.ub.u", false, cl);
-            int castState = globalCls.getField("d").getInt(null);
-            if (castState != 0) {
-                Log.i(TAG, "Keeping P2P alive because screen mirror/relay is active (state=" + castState + ")");
-                return;
-            }
-            Class<?> connSvcCls = Class.forName(
-                    "com.oplus.pantaconnect.sdk.connectionservice.connection.ConnectionService", false, cl);
-            Object connSvc = connSvcCls.getMethod("create").invoke(null);
-            CompletableFuture<?> fut = (CompletableFuture<?>) connSvcCls.getMethod("getAvailableDevices").invoke(connSvc);
-            fut.thenAccept(obj -> worker.post(() -> {
-                if (!(obj instanceof List)) return;
-                try {
-                    Object phone = findConnectedPhoneDevice((List<?>) obj, cl);
-                    if (phone == null) return;
-                    Class<?> connTypeCls = Class.forName("com.oplus.pantaconnect.sdk.connection.ConnectionType", false, cl);
-                    Object p2pEnum = Enum.valueOf((Class<Enum>) connTypeCls, "P2P");
-                    Class<?> optsCls = Class.forName(
-                            "com.oplus.pantaconnect.sdk.connectionservice.connection.GlobalDeviceConnectOptions", false, cl);
-                    Object opts = optsCls.getConstructor(connTypeCls).newInstance(p2pEnum);
-                    Class<?> wrapperCls = Class.forName("com.oplus.sdp.ta.i", false, cl);
-                    Object wrapper = wrapperCls.getMethod("g").invoke(null);
-                    Class<?> devCls = Class.forName(
-                            "com.oplus.pantaconnect.sdk.connectionservice.connection.DisplayDevice", false, cl);
-                    wrapperCls.getMethod("e", devCls, optsCls).invoke(wrapper, phone, opts);
-                    Log.i(TAG, "Released VirtualComm-owned Wi-Fi P2P connection");
-                } catch (Throwable error) {
-                    Log.w(TAG, "releaseHighSpeedP2pIfOwned failed", error);
-                }
-            }));
-        } catch (Throwable error) {
-            Log.w(TAG, "Could not release high-speed P2P", error);
-        }
-    }
-
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private static Object findConnectedPhoneDevice(List<?> devices, ClassLoader cl) {
-        try {
-            Class<?> devTypeCls = Class.forName("com.oplus.pantaconnect.sdk.DeviceType", false, cl);
-            Object phoneEnum = Enum.valueOf((Class<Enum>) devTypeCls, "PHONE");
-            Class<?> devStateCls = Class.forName(
-                    "com.oplus.pantaconnect.sdk.connectionservice.connection.DeviceState", false, cl);
-            Object connEnum = Enum.valueOf((Class<Enum>) devStateCls, "CONNECTED");
-            for (Object d : devices) {
-                if (d == null) continue;
-                Object type = d.getClass().getMethod("getDeviceType").invoke(d);
-                Object state = d.getClass().getMethod("getDeviceState").invoke(d);
-                if (phoneEnum.equals(type) && connEnum.equals(state)) {
-                    return d;
-                }
-            }
-        } catch (Throwable ignored) {}
-        return null;
-    }
-
-    private String readPublishedP2pGoMac() {
-        String mac = CompatSupport.getGlobalSetting(appContext, CompatPrefs.KEY_P2P_GO_MAC);
-        return CompatSupport.isValidMac(mac) ? mac : null;
-    }
-
-    private void queryP2pGoMacAndSwitch(String iface) {
-        String mac = readPublishedP2pGoMac();
-        if (mac == null) mac = getLocalP2pMac();
-        if (!CompatSupport.isValidMac(mac)) {
-            Log.i(TAG, "Wi-Fi P2P iface=" + iface + " is up, waiting for unredacted P2P GO MAC");
-            return;
-        }
-        activateP2pChannelOnMaster(iface, mac);
-    }
-
-    private void startHighSpeedP2pFlow() {
-        worker.removeCallbacks(p2pMonitorTask);
-        p2pNegotiationAttempts = 0;
-        if (isWifiEnabled()) {
-            lastP2pRequestElapsed = SystemClock.elapsedRealtime();
-            requestHighSpeedP2p();
-            scheduleP2pEvaluation(1200L);
-        }
-    }
-
-    private void activateP2pChannelOnMaster(String iface, String localMac) {
-        if (!shareNetEnabled || !oafConnected || !dataCtrlReady) return;
-        if (!CompatSupport.isValidMac(localMac)) return;
-        activeLocalP2pMac = localMac;
-        long now = SystemClock.elapsedRealtime();
-        if (now < bridgeRetryAfter) return;
-        boolean needRetry = p2pChannelRequested && activeP2pGw == null
-                && (now - p2pChannelRequestedElapsed > P2P_CHANNEL_RETRY_MS);
-        if (!p2pChannelRequested || needRetry) {
-            p2pChannelRequested = true;
-            p2pChannelRequestedElapsed = now;
-            Log.i(TAG, "Wi-Fi P2P ready iface=" + iface + " mac=" + localMac
-                    + (needRetry ? " (retry)" : "")
-                    + " -> switching phone VirtualDataMaster to Channel 1 (P2P)");
-            sendDatashredPublish((short) 53, localMac.getBytes(StandardCharsets.UTF_8));
-            sendDatashredPublish((short) 55, MiniProtobuf.encodeRemoteDataChlMacAddr(1, localMac));
-            sendDataChannelControl(1, true, false);
-        }
-    }
+    // ==================== OAF Connection Callbacks ====================
 
     void onOafConnected(long accId, int transportType, String peerAddr) {
         worker.post(() -> {
@@ -991,9 +453,8 @@ final class VirtualCommBridge {
             if (this.oafConnected && this.handshakeDone) {
                 Log.i(TAG, "Secondary OAF transport connected accId=" + accId
                         + " transport=" + transportType + " peerAddr=" + peerAddr);
-                if (transportType == 1 && shareNetEnabled && dataCtrlReady) {
-                    p2pNegotiationAttempts = 0;
-                    scheduleP2pEvaluation(300L);
+                if (transportType == 1) {
+                    p2pCoord.onSecondaryP2pTransportConnected();
                 }
                 return;
             }
@@ -1007,7 +468,7 @@ final class VirtualCommBridge {
                     + " peerAddr=" + peerAddr + "; waiting for phone version/handshake");
             worker.removeCallbacks(verifyFallbackTask);
             worker.postDelayed(verifyFallbackTask, 2000L);
-            publishTileState();
+            uiSync.publishTileState();
             ScreenMirrorBridge.getInstance().refreshConnectionAsync();
         });
     }
@@ -1027,22 +488,15 @@ final class VirtualCommBridge {
             datashredConnId = 8;
             remoteP2pMac = null;
             peerBtAddress = null;
-            bridgeRetryAfter = 0;
-            p2pNegotiationAttempts = 0;
-            p2pRequestedByVcomm = false;
-            p2pChannelRequested = false;
-            activeP2pGw = null;
-            activeP2pIface = null;
             masterDataChannelAddr = null;
             masterDataChannelAddrV6 = null;
             masterDnses = Collections.emptyList();
             worker.removeCallbacks(verifyFallbackTask);
-            worker.removeCallbacks(p2pMonitorTask);
-            dispatchP2pGateway("", "");
+            p2pCoord.resetOnDisconnect();
             stopDataService();
-            syncPadConnectSimLoadState();
-            notifyPadConnectDeviceCardUpdate();
-            publishTileState();
+            uiSync.syncSimLoadState();
+            uiSync.notifyDeviceCardUpdate();
+            uiSync.publishTileState();
         });
     }
 
@@ -1095,24 +549,24 @@ final class VirtualCommBridge {
             sendDmtpFrame((byte) 1, (byte) 1, (byte) 3, frame.serial, (short) -996, cap);
             handshakeDone = true;
             Log.i(TAG, "Replied SYSTEM_MSG_HANDSHAKERESP (-996); VirtualComm handshake ready!");
-            syncPadConnectSimLoadState();
-            notifyPadConnectDeviceCardUpdate();
-            publishTileState();
+            uiSync.syncSimLoadState();
+            uiSync.notifyDeviceCardUpdate();
+            uiSync.publishTileState();
         } else if (frame.msgId == -995) {
             handshakeDone = true;
             Log.i(TAG, "Received SYSTEM_MSG_HANDSHAKEDONE (-995)");
-            syncPadConnectSimLoadState();
-            publishTileState();
+            uiSync.syncSimLoadState();
+            uiSync.publishTileState();
         } else if (frame.msgId == -994) {
             applyPeerCapability(frame.payload);
             byte[] cap = VirtualCommProtocol.encodeCapability(false, false, true, true, 0);
             sendDmtpFrame((byte) 1, (byte) 1, (byte) 3, frame.serial, (short) -993, cap);
-            syncPadConnectSimLoadState();
-            publishTileState();
+            uiSync.syncSimLoadState();
+            uiSync.publishTileState();
         } else if (frame.msgId == -993) {
             applyPeerCapability(frame.payload);
-            syncPadConnectSimLoadState();
-            publishTileState();
+            uiSync.syncSimLoadState();
+            uiSync.publishTileState();
         } else if (frame.msgId == -1001) {
             Log.w(TAG, "Phone notified commcenterd died/restarted: "
                     + CompatSupport.toHex(frame.payload, false, 8));
@@ -1192,7 +646,8 @@ final class VirtualCommBridge {
         }
     }
 
-    private void sendDatashredPublish(short msgId, byte[] payload) {
+    @Override
+    public void sendDatashredPublish(short msgId, byte[] payload) {
         short serial = (short) dcpSerial.getAndIncrement();
         short add = (short) dmtpAdditional.getAndIncrement();
         sendRawDcPackage(VirtualCommProtocol.DCP_CMD_PUBLISH,
@@ -1234,11 +689,9 @@ final class VirtualCommBridge {
                     sendDatashredPublish((short) 1, new byte[]{15});
                     sendRemoteConfigStatusUpdate();
                     if (shareNetEnabled) {
-                        p2pChannelRequested = false;
-                        activeP2pGw = null;
                         sendShareConfirmAndRequestChannel(2);
                         scheduleDataStart(600L, false);
-                        startHighSpeedP2pFlow();
+                        p2pCoord.onSharingStarted();
                     }
                 }
                 break;
@@ -1261,7 +714,7 @@ final class VirtualCommBridge {
                 break;
             }
             case 54: {
-                String localMac = activeLocalP2pMac != null ? activeLocalP2pMac : getLocalP2pMac();
+                String localMac = p2pCoord.getPreferredLocalP2pMac();
                 Log.i(TAG, "Master requested slave P2P MAC -> replying " + localMac);
                 sendDatashredResponse(topicId, connId, msgId, reqAdditional, new byte[0]);
                 sendDatashredPublish((short) 53, localMac.getBytes(StandardCharsets.UTF_8));
@@ -1271,9 +724,7 @@ final class VirtualCommBridge {
                 int chlType = (int) MiniProtobuf.readVarintField(data, 1, 1);
                 String mac = MiniProtobuf.readStringField(data, 2);
                 Log.i(TAG, "Master RemoteDataChlMacAddrUpdate chlType=" + chlType + " mac=" + mac);
-                String replyMac = (chlType == 2)
-                        ? getLocalBtMac()
-                        : (activeLocalP2pMac != null ? activeLocalP2pMac : getLocalP2pMac());
+                String replyMac = (chlType == 2) ? getLocalBtMac() : p2pCoord.getPreferredLocalP2pMac();
                 sendDatashredResponse(topicId, connId, msgId, reqAdditional,
                         MiniProtobuf.encodeRemoteDataChlMacAddr(chlType, replyMac));
                 break;
@@ -1294,23 +745,7 @@ final class VirtualCommBridge {
                         MiniProtobuf.encodeNetworkInfoResp(info.slotId, 0));
                 if (shareNetEnabled) {
                     sendShareDataChange(true, "connected");
-                    String chlAddr = info.dataChannelAddr;
-                    if (CompatSupport.isValidP2pGateway(chlAddr) && SystemClock.elapsedRealtime() >= bridgeRetryAfter) {
-                        String iface = activeP2pIface != null
-                                ? activeP2pIface : CompatSupport.findActiveP2pIface(true);
-                        if (iface != null) {
-                            activeP2pGw = chlAddr;
-                            activeP2pIface = iface;
-                            p2pNegotiationAttempts = 0;
-                            worker.removeCallbacks(p2pMonitorTask);
-                            Log.i(TAG, "Master switched to HIGH-SPEED Wi-Fi P2P channel! gw="
-                                    + chlAddr + " iface=" + iface);
-                            dispatchP2pGateway(chlAddr, iface);
-                        }
-                    } else if ("192.168.199.2".equals(chlAddr) && activeP2pGw != null) {
-                        activeP2pGw = null;
-                        dispatchP2pGateway("", "");
-                    }
+                    p2pCoord.applyMasterP2pGateway(info.dataChannelAddr, info.dataChannelAddrV6);
                 }
                 break;
             }
@@ -1366,19 +801,22 @@ final class VirtualCommBridge {
                 + " cellAddrs=" + info.cellAddrs + " dns=" + info.dnses + " gw=" + info.gateways);
     }
 
-    private void sendRemoteConfigStatusUpdate() {
+    @Override
+    public void sendRemoteConfigStatusUpdate() {
         sendDatashredPublish((short) 52, buildSlaveConfigStatus());
     }
 
-    private void sendShareConfirmAndRequestChannel(int channelType) {
+    @Override
+    public void sendShareConfirmAndRequestChannel(int channelType) {
         sendDatashredPublish((short) 204, MiniProtobuf.encodeSlaveShareConfirmUpdate(defaultDataSlotId, true));
         sendDatashredPublish((short) 205, new byte[0]);
         sendDataChannelControl(channelType, true, false);
-        String mac = (channelType == 2) ? getLocalBtMac() : getLocalP2pMac();
+        String mac = (channelType == 2) ? getLocalBtMac() : P2pChannelCoordinator.getLocalP2pMac();
         sendDatashredPublish((short) 55, MiniProtobuf.encodeRemoteDataChlMacAddr(channelType, mac));
     }
 
-    private void sendDataChannelControl(int channelType, boolean requireChl, boolean force) {
+    @Override
+    public void sendDataChannelControl(int channelType, boolean requireChl, boolean force) {
         sendDatashredPublish((short) 210,
                 MiniProtobuf.encodeSlaveMasterDataChannelMsg(requireChl, channelType, force));
     }
@@ -1388,26 +826,7 @@ final class VirtualCommBridge {
     }
 
     private byte[] buildSlaveConfigStatus() {
-        return MiniProtobuf.encodeSlaveConfigStatus(isWifiEnabled(), false, shareNetEnabled);
-    }
-
-    private static String getLocalP2pMac() {
-        try {
-            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
-            while (ifaces != null && ifaces.hasMoreElements()) {
-                NetworkInterface ni = ifaces.nextElement();
-                String name = ni.getName();
-                if (name != null && name.startsWith("p2p")) {
-                    byte[] hw = ni.getHardwareAddress();
-                    if (hw != null && hw.length == 6) {
-                        return String.format("%02x:%02x:%02x:%02x:%02x:%02x",
-                                hw[0] & 0xFF, hw[1] & 0xFF, hw[2] & 0xFF,
-                                hw[3] & 0xFF, hw[4] & 0xFF, hw[5] & 0xFF);
-                    }
-                }
-            }
-        } catch (Throwable ignored) {}
-        return "02:00:00:00:00:00";
+        return MiniProtobuf.encodeSlaveConfigStatus(p2pCoord.isWifiEnabled(), false, shareNetEnabled);
     }
 
     private static String getLocalBtMac() {
