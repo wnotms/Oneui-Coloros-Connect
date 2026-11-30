@@ -1,5 +1,6 @@
 package local.tabs9.opluscompat;
 
+import android.app.KeyguardManager;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
@@ -13,6 +14,7 @@ import java.lang.reflect.Method;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Zero-polling bridge inside com.oplus.padconnect that synchronizes OPPO Phone Screen Mirroring
@@ -27,6 +29,31 @@ final class ScreenMirrorBridge {
     private final AtomicBoolean receiverRegistered = new AtomicBoolean();
     private volatile Context appContext;
     private volatile ClassLoader appClassLoader;
+
+    private final AtomicLong queryGeneration = new AtomicLong();
+    private volatile Phone phone;
+    // Only read or written by receivers and completions on the main looper.
+    private String pendingStartId;
+
+    private static final class Phone {
+        final String id, name;
+        final boolean bluetooth, p2p;
+
+        Phone(String id, String name, List<?> types) {
+            this.id = id;
+            this.name = name;
+            boolean bt = false, wifiDirect = false;
+            if (types != null) {
+                for (Object type : types) {
+                    String transport = ((Enum<?>) type).name();
+                    bt |= transport.equals("SPP") || transport.equals("SPP_INSECURE") || transport.equals("GATT");
+                    wifiDirect |= transport.equals("P2P");
+                }
+            }
+            bluetooth = bt;
+            p2p = wifiDirect;
+        }
+    }
 
     private ScreenMirrorBridge() {}
 
@@ -77,12 +104,12 @@ final class ScreenMirrorBridge {
             });
             module.hook(setConnectState).intercept(chain -> {
                 Object res = chain.proceed();
-                publishMirrorState();
+                refreshConnectionAsync();
                 return res;
             });
             module.hook(setP2pState).intercept(chain -> {
                 Object res = chain.proceed();
-                publishMirrorState();
+                refreshConnectionAsync();
                 return res;
             });
         } catch (ReflectiveOperationException error) {
@@ -95,91 +122,63 @@ final class ScreenMirrorBridge {
         appContext = ctx.getApplicationContext();
         ensureTileCommandReceiver(appContext);
         publishMirrorState();
-        refreshConnectionAsync(null);
+        refreshConnectionAsync();
     }
 
     void refreshConnectionAsync() {
-        refreshConnectionAsync(null);
-    }
-
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private void refreshConnectionAsync(Runnable afterHydrate) {
+        long generation = queryGeneration.incrementAndGet();
         ClassLoader cl = appClassLoader;
-        if (cl == null) {
-            if (afterHydrate != null) mainHandler.post(afterHydrate);
-            return;
-        }
+        if (cl == null) return;
         try {
-            Class<?> connSvcCls = Class.forName(
+            Class<?> service = Class.forName(
                     "com.oplus.pantaconnect.sdk.connectionservice.connection.ConnectionService", false, cl);
-            Object connSvc = connSvcCls.getMethod("create").invoke(null);
-            CompletableFuture<?> fut = (CompletableFuture<?>) connSvcCls.getMethod("getAvailableDevices").invoke(connSvc);
-            fut.thenAccept(obj -> mainHandler.post(() -> {
-                if (obj instanceof List) {
-                    hydrateConnectedPhone((List<?>) obj, cl);
-                }
-                publishMirrorState();
-                if (afterHydrate != null) afterHydrate.run();
-            })).exceptionally(err -> {
-                mainHandler.post(() -> {
-                    publishMirrorState();
-                    if (afterHydrate != null) afterHydrate.run();
-                });
-                return null;
-            });
+            Object client = service.getMethod("create").invoke(null);
+            CompletableFuture<?> query = (CompletableFuture<?>) service.getMethod("getAvailableDevices").invoke(client);
+            query.whenComplete((result, error) -> mainHandler.post(() ->
+                    finishQuery(generation, result instanceof List ? (List<?>) result : null, error, cl)));
         } catch (Throwable error) {
-            Log.w(TAG, "refreshConnectionAsync failed", error);
-            if (afterHydrate != null) mainHandler.post(afterHydrate);
+            mainHandler.post(() -> finishQuery(generation, null, error, cl));
         }
     }
 
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private void hydrateConnectedPhone(List<?> devices, ClassLoader cl) {
+    private void finishQuery(long generation, List<?> devices, Throwable error, ClassLoader cl) {
+        if (generation != queryGeneration.get()) return;
+        Phone selected = null;
         try {
-            Class<?> devTypeCls = Class.forName("com.oplus.pantaconnect.sdk.DeviceType", false, cl);
-            Object phoneEnum = Enum.valueOf((Class<Enum>) devTypeCls, "PHONE");
-            Class<?> devStateCls = Class.forName(
-                    "com.oplus.pantaconnect.sdk.connectionservice.connection.DeviceState", false, cl);
-            Object connEnum = Enum.valueOf((Class<Enum>) devStateCls, "CONNECTED");
-            Object phone = null;
-            for (Object d : devices) {
-                if (d == null) continue;
-                Object type = d.getClass().getMethod("getDeviceType").invoke(d);
-                Object state = d.getClass().getMethod("getDeviceState").invoke(d);
-                if (phoneEnum.equals(type) && connEnum.equals(state)) {
-                    phone = d;
-                    break;
-                }
-            }
-            if (phone == null) return;
-            Class<?> globalCls = Class.forName("com.oplus.sdp.ub.u", false, cl);
-            int curBt = globalCls.getField("u").getInt(null);
-            if (curBt != 2) {
-                globalCls.getField("u").setInt(null, 2);
-            }
-            Object nameObj = phone.getClass().getMethod("getDisplayName").invoke(phone);
-            if (nameObj instanceof String && !((String) nameObj).isEmpty()) {
-                globalCls.getField("j").set(null, nameObj);
-            }
-            Object dvdObj = phone.getClass().getMethod("getProtocolDeviceId").invoke(phone);
-            if (dvdObj instanceof String && !((String) dvdObj).isEmpty()) {
-                Object curDvd = globalCls.getField("l").get(null);
-                if (!(curDvd instanceof String) || ((String) curDvd).isEmpty()) {
-                    globalCls.getField("l").set(null, dvdObj);
-                }
-            }
-            List<?> types = (List<?>) phone.getClass().getMethod("getConnectedTypes").invoke(phone);
-            if (types != null) {
-                Class<?> connTypeCls = Class.forName("com.oplus.pantaconnect.sdk.connection.ConnectionType", false, cl);
-                Object p2pEnum = Enum.valueOf((Class<Enum>) connTypeCls, "P2P");
-                if (types.contains(p2pEnum)) {
-                    globalCls.getField("q").setBoolean(null, true);
-                }
-            }
-            Log.i(TAG, "Hydrated connected phone from ConnectionService: name=" + nameObj);
-        } catch (Throwable error) {
-            Log.w(TAG, "hydrateConnectedPhone failed", error);
+            if (error != null) throw error;
+            if (devices != null) selected = selectPhone(devices, cl);
+        } catch (Throwable failure) {
+            Log.w(TAG, "Could not refresh connected phone", failure);
         }
+        if (generation != queryGeneration.get()) return;
+        phone = selected;
+        String expected = pendingStartId;
+        pendingStartId = null;
+        publishMirrorState();
+        if (selected != null && selected.id.equals(expected)) handleToggleMirror(true, selected);
+    }
+
+    private Phone selectPhone(List<?> devices, ClassLoader cl) throws ReflectiveOperationException {
+        Class<?> global = Class.forName("com.oplus.sdp.ub.u", false, cl);
+        Object stockId = global.getField("l").get(null);
+        Phone candidate = null;
+        int connectedCount = 0;
+        for (Object device : devices) {
+            if (device == null) continue;
+            Class<?> type = device.getClass();
+            Enum<?> kind = (Enum<?>) type.getMethod("getDeviceType").invoke(device);
+            Enum<?> state = (Enum<?>) type.getMethod("getDeviceState").invoke(device);
+            if (kind == null || state == null
+                    || !kind.name().equals("PHONE") || !state.name().equals("CONNECTED")) continue;
+            String id = (String) type.getMethod("getProtocolDeviceId").invoke(device);
+            if (id == null || id.isEmpty()) continue;
+            String name = (String) type.getMethod("getDisplayName").invoke(device);
+            List<?> types = (List<?>) type.getMethod("getConnectedTypes").invoke(device);
+            candidate = new Phone(id, name == null ? "" : name, types);
+            if (id.equals(stockId)) return candidate;
+            connectedCount++;
+        }
+        return connectedCount == 1 ? candidate : null;
     }
 
     private void ensureTileCommandReceiver(Context ctx) {
@@ -195,9 +194,7 @@ final class ScreenMirrorBridge {
                     String action = intent.getAction();
                     if (ScreenMirrorTileService.ACTION_MIRROR_SYNC_REQ.equals(action)) {
                         publishMirrorState();
-                        if (!isPhoneConnected()) {
-                            refreshConnectionAsync(null);
-                        }
+                        refreshConnectionAsync();
                         return;
                     }
                     if (ScreenMirrorTileService.ACTION_MIRROR_TOGGLE.equals(action)) {
@@ -205,10 +202,11 @@ final class ScreenMirrorBridge {
                         boolean target = intent.hasExtra(ScreenMirrorTileService.EXTRA_ENABLE)
                                 ? intent.getBooleanExtra(ScreenMirrorTileService.EXTRA_ENABLE, !currentMirror)
                                 : !currentMirror;
-                        if (target && !isPhoneConnected()) {
-                            refreshConnectionAsync(() -> handleToggleMirror(true));
+                        pendingStartId = target ? intent.getStringExtra(ScreenMirrorTileService.EXTRA_PEER_ID) : null;
+                        if (target) {
+                            refreshConnectionAsync();
                         } else {
-                            handleToggleMirror(target);
+                            handleToggleMirror(false, null);
                         }
                     }
                 }
@@ -219,64 +217,54 @@ final class ScreenMirrorBridge {
         }
     }
 
-    private void handleToggleMirror(boolean enable) {
-        mainHandler.post(() -> {
-            Context ctx = appContext;
-            ClassLoader cl = appClassLoader;
-            if (ctx == null || cl == null) return;
-            try {
-                boolean connected = isPhoneConnected();
-                int castState = readCastState();
-                boolean mirroring = castState == 1 || castState == 2;
-                if (enable) {
-                    if (!connected) {
-                        Log.i(TAG, "QS tile mirror ON ignored: no phone connected");
-                        publishMirrorState();
-                        return;
-                    }
-                    if (mirroring) {
-                        publishMirrorState();
-                        return;
-                    }
-                    Class<?> castUtil = Class.forName("com.oplus.sdp.ub.b", false, cl);
-                    Class<?> synergySvc = Class.forName("com.oplus.padconnect.service.SynergyService", false, cl);
-                    boolean isRelay = synergySvc.getField("o0").getBoolean(null);
-                    Log.i(TAG, "Starting Screen Mirroring from QS tile (isRelay=" + isRelay + ")");
-                    if (isRelay) {
-                        castUtil.getMethod("d").invoke(null);
-                    } else {
-                        castUtil.getMethod("b", boolean.class).invoke(null, Boolean.FALSE);
-                    }
-                } else {
-                    if (!mirroring) {
-                        publishMirrorState();
-                        return;
-                    }
-                    Log.i(TAG, "Stopping Screen Mirroring from QS tile");
-                    Class<?> castUtil = Class.forName("com.oplus.sdp.ub.b", false, cl);
-                    Class<?> settingsUtil = Class.forName("com.oplus.sdp.sb.b", false, cl);
-                    castUtil.getMethod("g", Context.class).invoke(null, ctx);
-                    settingsUtil.getMethod("o", Context.class, int.class).invoke(null, ctx, 0);
-                    settingsUtil.getMethod("p", Context.class, int.class).invoke(null, ctx, 0);
-                }
-            } catch (Throwable error) {
-                Log.w(TAG, "handleToggleMirror(" + enable + ") failed", error);
-            }
-            publishMirrorState();
-        });
-    }
-
-    private boolean isPhoneConnected() {
+    private void handleToggleMirror(boolean enable, Phone selected) {
+        Context ctx = appContext;
         ClassLoader cl = appClassLoader;
-        if (cl == null) return false;
+        if (ctx == null || cl == null) return;
         try {
-            Class<?> globalCls = Class.forName("com.oplus.sdp.ub.u", false, cl);
-            int btState = globalCls.getField("u").getInt(null);
-            boolean p2p = globalCls.getField("q").getBoolean(null);
-            return btState == 2 || p2p;
-        } catch (Throwable ignored) {
-            return false;
+            int castState = readCastState();
+            boolean mirroring = castState == 1 || castState == 2;
+            if (enable) {
+                KeyguardManager lock = ctx.getSystemService(KeyguardManager.class);
+                if (lock == null || lock.isDeviceLocked()) {
+                    publishMirrorState();
+                    return;
+                }
+                if (mirroring) {
+                    publishMirrorState();
+                    return;
+                }
+                Class<?> castUtil = Class.forName("com.oplus.sdp.ub.b", false, cl);
+                Class<?> synergySvc = Class.forName("com.oplus.padconnect.service.SynergyService", false, cl);
+                // Populate the donor's cold-start fields only for the freshly verified target.
+                Class<?> global = Class.forName("com.oplus.sdp.ub.u", false, cl);
+                global.getField("l").set(null, selected.id);
+                global.getField("j").set(null, selected.name);
+                global.getField("u").setInt(null, selected.bluetooth ? 2 : 0);
+                global.getField("q").setBoolean(null, selected.p2p);
+                boolean isRelay = synergySvc.getField("o0").getBoolean(null);
+                Log.i(TAG, "Starting Screen Mirroring from QS tile (isRelay=" + isRelay + ")");
+                if (isRelay) {
+                    castUtil.getMethod("d").invoke(null);
+                } else {
+                    castUtil.getMethod("b", boolean.class).invoke(null, Boolean.FALSE);
+                }
+            } else {
+                if (!mirroring) {
+                    publishMirrorState();
+                    return;
+                }
+                Log.i(TAG, "Stopping Screen Mirroring from QS tile");
+                Class<?> castUtil = Class.forName("com.oplus.sdp.ub.b", false, cl);
+                Class<?> settingsUtil = Class.forName("com.oplus.sdp.sb.b", false, cl);
+                castUtil.getMethod("g", Context.class).invoke(null, ctx);
+                settingsUtil.getMethod("o", Context.class, int.class).invoke(null, ctx, 0);
+                settingsUtil.getMethod("p", Context.class, int.class).invoke(null, ctx, 0);
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "handleToggleMirror(" + enable + ") failed", error);
         }
+        publishMirrorState();
     }
 
     private int readCastState() {
@@ -290,26 +278,15 @@ final class ScreenMirrorBridge {
         }
     }
 
-    private String readPeerName() {
-        ClassLoader cl = appClassLoader;
-        if (cl == null) return "";
-        try {
-            Class<?> globalCls = Class.forName("com.oplus.sdp.ub.u", false, cl);
-            Object name = globalCls.getField("j").get(null);
-            return name instanceof String ? (String) name : "";
-        } catch (Throwable ignored) {
-            return "";
-        }
-    }
-
     private void publishMirrorState() {
         Context ctx = appContext;
         if (ctx == null) return;
         try {
-            boolean connected = isPhoneConnected();
+            Phone selected = phone;
+            boolean connected = selected != null;
             int castState = readCastState();
             boolean mirroring = castState == 1 || castState == 2;
-            String peerName = connected ? readPeerName() : "";
+            String peerName = connected ? selected.name : "";
             Intent state = new Intent(ScreenMirrorTileService.ACTION_MIRROR_STATE);
             state.setComponent(new ComponentName(
                     "local.tabs9.opluscompat", "local.tabs9.opluscompat.VirtualDataControlReceiver"));
@@ -317,6 +294,7 @@ final class ScreenMirrorBridge {
             state.putExtra(ScreenMirrorTileService.EXTRA_MIRRORING, mirroring);
             state.putExtra(ScreenMirrorTileService.EXTRA_CAST_STATE, castState);
             state.putExtra(ScreenMirrorTileService.EXTRA_PEER_NAME, peerName);
+            state.putExtra(ScreenMirrorTileService.EXTRA_PEER_ID, connected ? selected.id : "");
             ctx.sendBroadcast(state);
         } catch (Throwable error) {
             Log.w(TAG, "Could not publish mirror state to ScreenMirrorTileService", error);

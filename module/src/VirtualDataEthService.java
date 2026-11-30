@@ -28,6 +28,7 @@ import java.io.FileDescriptor;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PrintWriter;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
@@ -106,6 +107,7 @@ public final class VirtualDataEthService extends Service {
         FileDescriptor cancelWakeFd;
         volatile boolean cancelled;
         LocalSocket socket;
+        final GatewayCommands<P2pTarget> commands = new GatewayCommands<>();
     }
 
     private static final class EthSession {
@@ -118,7 +120,6 @@ public final class VirtualDataEthService extends Service {
         volatile OutputStream out;
         DaemonAttempt attempt;
         P2pTarget p2pTarget;
-        String pendingP2pId;
         BluetoothSocket bluetooth;
         Thread ethThread;
         Thread btThread;
@@ -219,7 +220,7 @@ public final class VirtualDataEthService extends Service {
             }
             notifEnabled = CompatPrefs.isDataNotificationEnabled(this);
             if (notifEnabled) {
-                showOrUpdateNotification(p2pHighSpeedActive ? LABEL_RUNNING_P2P : LABEL_RUNNING_BT, true);
+                showOrUpdateNotification(transportLabel(), true);
                 ensureSpeedMeterStarted();
             } else {
                 stopSpeedMeter();
@@ -236,7 +237,7 @@ public final class VirtualDataEthService extends Service {
         if (TextUtils.isEmpty(btAddr)) {
             Log.w(TAG, "START missing bt_addr");
             if (startedFgs) {
-                showOrUpdateNotification(LABEL_RUNNING_BT, true);
+                showOrUpdateNotification(transportLabel(), true);
                 hideForegroundNotification();
             }
             stopSelf();
@@ -244,9 +245,9 @@ public final class VirtualDataEthService extends Service {
         }
         notifEnabled = CompatPrefs.isDataNotificationEnabled(this);
         if (notifEnabled) {
-            showOrUpdateNotification(LABEL_RUNNING_BT, true);
+            showOrUpdateNotification(transportLabel(), true);
         } else if (startedFgs) {
-            showOrUpdateNotification(LABEL_RUNNING_BT, true);
+            showOrUpdateNotification(transportLabel(), true);
             hideForegroundNotification();
         }
         startSession(btAddr, dnsList, mtu);
@@ -269,15 +270,13 @@ public final class VirtualDataEthService extends Service {
             return;
         }
         P2pTarget requested = pendingP2p;
-        if (previous != null && previous.p2pTarget != null) {
-            requested = previous.p2pTarget;
-        }
         stopSession();
 
         EthSession current = new EthSession(btAddr, dnsList, Math.min(mtu, DEFAULT_MTU));
         if (requested != null && current.peer.equalsIgnoreCase(requested.peer)) {
             current.p2pTarget = requested;
-            current.pendingP2pId = requested.id;
+        } else {
+            pendingP2p = requested;
         }
         session = current;
         running = sRunning = true;
@@ -303,7 +302,6 @@ public final class VirtualDataEthService extends Service {
         previous.out = null;
         previous.btSink = null;
         previous.p2pTarget = null;
-        previous.pendingP2pId = null;
         DaemonAttempt attempt = previous.attempt;
         previous.attempt = null;
         if (attempt != null) {
@@ -332,39 +330,26 @@ public final class VirtualDataEthService extends Service {
         if (current.p2pTarget != null && next != null && next.id.equals(current.p2pTarget.id)) return;
 
         current.p2pTarget = next;
-        current.pendingP2pId = next != null ? next.id : null;
-        if (next == null && p2pHighSpeedActive) {
-            p2pHighSpeedActive = false;
-            if (running && notifEnabled) showOrUpdateNotification(LABEL_RUNNING_BT, false);
-            notifyAll();
-        }
-        if (current.ready) {
-            dispatchP2pCommandAsync(current, next);
-        }
+        dispatchP2pCommand(current);
     }
 
-    private void dispatchP2pCommandAsync(EthSession current, P2pTarget target) {
-        if (ctlExecutor.isShutdown()) return;
+    // Called under the service lock. Every command, including initial setup, goes through here.
+    private void dispatchP2pCommand(EthSession current) {
+        DaemonAttempt attempt = current.attempt;
+        P2pTarget target = current.p2pTarget;
+        if (!current.ready || attempt == null || !attempt.commands.begin(target)) return;
+        OutputStream out = current.out;
         ctlExecutor.execute(() -> {
             try {
-                synchronized (VirtualDataEthService.this) {
-                    if (session != current || !current.ready || current.p2pTarget != target) return;
-                }
-                if (target != null) {
-                    byte[] payload = encodeP2pPayload(target.gw, target.iface);
-                    sendEthFrame(current, ETH_MSG_SET_P2P, payload, 0, payload.length);
-                } else {
-                    sendEthFrame(current, ETH_MSG_CLEAR_P2P, null, 0, 0);
+                byte[] payload = target == null ? null : encodeP2pPayload(target.gw, target.iface);
+                synchronized (current.writeLock) {
+                    if (out != current.out || !current.ready) return;
+                    writeFrame(out, target == null ? ETH_MSG_CLEAR_P2P : ETH_MSG_SET_P2P,
+                            payload, 0, payload == null ? 0 : payload.length);
                 }
             } catch (IOException error) {
-                Log.w(TAG, "Could not send ETH P2P control command", error);
-                synchronized (VirtualDataEthService.this) {
-                    if (session == current && target != null && current.p2pTarget == target) {
-                        current.p2pTarget = null;
-                        current.pendingP2pId = null;
-                        sendBridgeFailedBroadcast(target.id);
-                    }
-                }
+                Log.w(TAG, "Gateway write failed; reconnecting daemon socket", error);
+                closeSocketQuietly(attempt.socket);
             }
         });
     }
@@ -406,24 +391,15 @@ public final class VirtualDataEthService extends Service {
                 }
                 sock.setSoTimeout(0);
 
-                P2pTarget initialP2p;
                 synchronized (this) {
                     if (attempt.cancelled || session != current) return;
                     current.out = out;
                     current.ready = true;
                     failures = 0;
-                    initialP2p = current.p2pTarget;
-                    if (initialP2p != null) {
-                        current.pendingP2pId = initialP2p.id;
-                    }
+                    dispatchP2pCommand(current);
                     notifyAll();
                 }
                 Log.i(TAG, "Native Ethernet (eth9) active mtu=" + current.mtu);
-
-                if (initialP2p != null) {
-                    byte[] payload = encodeP2pPayload(initialP2p.gw, initialP2p.iface);
-                    sendEthFrame(current, ETH_MSG_SET_P2P, payload, 0, payload.length);
-                }
 
                 byte[] packet = new byte[4096];
                 while (session == current && current.ready) {
@@ -447,6 +423,7 @@ public final class VirtualDataEthService extends Service {
                                     synchronized (this) {
                                         if (current.btSink == sink) {
                                             current.btSink = null;
+                                            updateTransportNotification();
                                             CompatSupport.closeQuietly(current.bluetooth);
                                         }
                                     }
@@ -458,29 +435,21 @@ public final class VirtualDataEthService extends Service {
                         String failedId = null;
                         synchronized (this) {
                             if (session != current) break;
-                            if (active) {
-                                p2pHighSpeedActive = true;
-                                current.pendingP2pId = null;
+                            if (!attempt.commands.awaitingReply()) {
+                                throw new IOException("Unexpected gateway reply");
+                            }
+                            P2pTarget completed = attempt.commands.acknowledge(active);
+                            p2pHighSpeedActive = active && completed != null;
+                            if (p2pHighSpeedActive) {
+                                current.btSink = null;
                                 CompatSupport.closeQuietly(current.bluetooth);
                                 current.bluetooth = null;
-                                if (running && notifEnabled) {
-                                    showOrUpdateNotification(LABEL_RUNNING_P2P, false);
-                                }
-                                Log.i(TAG, "Native Ethernet (eth9) switched to 5G Wi-Fi P2P");
-                            } else {
-                                p2pHighSpeedActive = false;
-                                if (current.pendingP2pId != null) {
-                                    failedId = current.pendingP2pId;
-                                    current.pendingP2pId = null;
-                                    if (current.p2pTarget != null && failedId.equals(current.p2pTarget.id)) {
-                                        current.p2pTarget = null;
-                                    }
-                                }
-                                if (running && notifEnabled) {
-                                    showOrUpdateNotification(LABEL_RUNNING_BT, false);
-                                }
-                                Log.i(TAG, "Native Ethernet (eth9) using Bluetooth channel");
+                            } else if (completed != null && completed == current.p2pTarget) {
+                                failedId = completed.id;
+                                current.p2pTarget = null;
                             }
+                            dispatchP2pCommand(current);
+                            updateTransportNotification();
                             notifyAll();
                         }
                         if (failedId != null) {
@@ -504,11 +473,12 @@ public final class VirtualDataEthService extends Service {
                     if (current.attempt == attempt) {
                         current.attempt = null;
                     }
-                    if (p2pHighSpeedActive) {
+                    if (session == current) {
                         p2pHighSpeedActive = false;
-                        if (running && notifEnabled) {
-                            showOrUpdateNotification(LABEL_RUNNING_BT, false);
-                        }
+                        current.btSink = null;
+                        CompatSupport.closeQuietly(current.bluetooth);
+                        current.bluetooth = null;
+                        updateTransportNotification();
                         notifyAll();
                     }
                 }
@@ -555,8 +525,9 @@ public final class VirtualDataEthService extends Service {
                     tap.sendInitialArpRequest();
                     sink = tap::sendIpv4Packet;
                     synchronized (this) {
-                        if (session != current || p2pHighSpeedActive || current.bluetooth != sock) continue;
+                        if (session != current || !current.ready || p2pHighSpeedActive || current.bluetooth != sock) continue;
                         current.btSink = sink;
+                        updateTransportNotification();
                         failures = 0;
                     }
                     final PacketSink published = sink;
@@ -567,7 +538,10 @@ public final class VirtualDataEthService extends Service {
                     }
                 } finally {
                     synchronized (this) {
-                        if (current.btSink == sink) current.btSink = null;
+                        if (sink != null && current.btSink == sink) {
+                            current.btSink = null;
+                            if (session == current) updateTransportNotification();
+                        }
                         if (current.bluetooth == sock) current.bluetooth = null;
                     }
                     CompatSupport.closeQuietly(sock);
@@ -643,14 +617,42 @@ public final class VirtualDataEthService extends Service {
             if (out == null || !current.ready || session != current) {
                 throw new IOException("ETH bridge not ready");
             }
-            out.write(type & 0xFF);
-            out.write((len >>> 8) & 0xFF);
-            out.write(len & 0xFF);
-            if (len > 0 && data != null) {
-                out.write(data, off, len);
-            }
-            out.flush();
+            writeFrame(out, type, data, off, len);
         }
+    }
+
+    private static void writeFrame(OutputStream out, int type, byte[] data, int off, int len)
+            throws IOException {
+        out.write(type);
+        out.write(len >>> 8);
+        out.write(len);
+        if (len > 0) out.write(data, off, len);
+        out.flush();
+    }
+
+    private synchronized String transportState() {
+        if (session == null) return "off";
+        if (!session.ready) return "unavailable";
+        if (p2pHighSpeedActive) return "p2p";
+        return session.btSink == null ? "connecting" : "bluetooth";
+    }
+
+    @Override
+    protected void dump(FileDescriptor fd, PrintWriter writer, String[] args) {
+        writer.println("TABS9_TRANSPORT=" + transportState());
+    }
+
+    private String transportLabel() {
+        switch (transportState()) {
+            case "p2p": return LABEL_RUNNING_P2P;
+            case "bluetooth": return LABEL_RUNNING_BT;
+            case "unavailable": return "共享数据通道暂不可用，正在重连";
+            default: return "正在建立共享数据通道";
+        }
+    }
+
+    private void updateTransportNotification() {
+        if (running && notifEnabled) showOrUpdateNotification(transportLabel(), false);
     }
 
     private void sendBridgeFailedBroadcast(String requestId) {
@@ -758,7 +760,7 @@ public final class VirtualDataEthService extends Service {
             } else {
                 idleTicks = 0;
             }
-            String base = p2pHighSpeedActive ? LABEL_RUNNING_P2P : LABEL_RUNNING_BT;
+            String base = transportLabel();
             String text = base + " \u00b7 \u2193 " + formatRate(rxBps) + " \u2191 " + formatRate(txBps);
             if (!text.equals(lastText)) {
                 lastText = text;

@@ -81,6 +81,24 @@ class RouteTest(unittest.TestCase):
         return subprocess.run(["sh", str(self.script), action, "192.168.49.2", "p2p-test"],
                               env=env, capture_output=True, text=True).returncode
 
+    def test_supervisor_relaunches_with_bounded_backoff(self):
+        fake_bin = self.base / "bin"
+        fake_bin.mkdir(exist_ok=True)
+        bridge = fake_bin / "tabs9_p2p_bridge"
+        bridge.write_text('#!/bin/sh\necho run >> "$TRACE"\nexit 1\n')
+        bridge.chmod(0o755)
+        pause = fake_bin / "sleep"
+        pause.write_text('#!/bin/sh\necho "$1" >> "$TRACE"\n'
+                         '[ "$(wc -l < "$TRACE")" -lt 16 ] || touch "$STOP"\n')
+        pause.chmod(0o755)
+        trace = self.base / "trace"
+        env = dict(os.environ, PATH=f"{fake_bin}:/usr/bin:/bin", TRACE=str(trace),
+                   STOP=str(self.base / "disable"))
+        subprocess.run(["sh", str(self.script), "supervise"], env=env, check=True, timeout=5)
+        events = trace.read_text().splitlines()
+        self.assertEqual(["run"] * 8, events[::2])
+        self.assertEqual(["1", "2", "4", "8", "16", "32", "32", "32"], events[1::2])
+
     def test_rollback_and_existing_rules(self):
         existing = [["rule", "pref", "12500", "lookup", "77"],
                     ["fw", "FORWARD", "-i", "vdata0", "-o", "p2p-test", "-j", "ACCEPT"]]

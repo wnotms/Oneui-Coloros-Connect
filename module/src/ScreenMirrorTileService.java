@@ -25,6 +25,7 @@ public final class ScreenMirrorTileService extends TileService {
     static final String EXTRA_CONNECTED = "connected";
     static final String EXTRA_MIRRORING = "mirroring";
     static final String EXTRA_CAST_STATE = "cast_state";
+    static final String EXTRA_PEER_ID = "mirror_peer_id";
     static final String EXTRA_PEER_NAME = "peer_name";
     static final String EXTRA_ENABLE = "enable";
 
@@ -37,15 +38,21 @@ public final class ScreenMirrorTileService extends TileService {
     private static volatile boolean sConnected;
     private static volatile boolean sMirroring;
     private static volatile int sCastState;
+    private static volatile String sPeerId = "";
     private static volatile String sPeerName = "";
     private static volatile WeakReference<ScreenMirrorTileService> sListeningRef = new WeakReference<>(null);
 
     static void updateState(Context context, boolean connected, boolean mirroring,
-                            int castState, String peerName) {
+                            int castState, String peerName, String peerId) {
+        String id = peerId == null ? "" : peerId;
+        String name = peerName == null ? "" : peerName;
+        if (sConnected == connected && sMirroring == mirroring && sCastState == castState
+                && id.equals(sPeerId) && name.equals(sPeerName)) return;
+        sPeerId = id;
         sConnected = connected;
         sMirroring = mirroring;
         sCastState = castState;
-        sPeerName = peerName != null ? peerName : "";
+        sPeerName = name;
         notifyServiceStateChanged(context);
     }
 
@@ -91,7 +98,24 @@ public final class ScreenMirrorTileService extends TileService {
             refreshTile();
             return;
         }
-        boolean targetEnable = !currentlyMirroring;
+        if (currentlyMirroring) {
+            toggle(false, sPeerId);
+            return;
+        }
+        String expected = sPeerId;
+        Runnable start = () -> {
+            if (!sConnected || expected.isEmpty() || !expected.equals(sPeerId)
+                    || sMirroring || sCastState == 1 || sCastState == 2) {
+                requestBridgeStateSync();
+                return;
+            }
+            toggle(true, expected);
+        };
+        if (isLocked()) unlockAndRun(start);
+        else start.run();
+    }
+
+    private void toggle(boolean targetEnable, String peerId) {
         sMirroring = targetEnable;
         sCastState = targetEnable ? 1 : 0;
 
@@ -110,7 +134,8 @@ public final class ScreenMirrorTileService extends TileService {
 
         Intent toggle = new Intent(ACTION_MIRROR_TOGGLE)
                 .setPackage(PKG_PADCONNECT)
-                .putExtra(EXTRA_ENABLE, targetEnable);
+                .putExtra(EXTRA_ENABLE, targetEnable)
+                .putExtra(EXTRA_PEER_ID, peerId);
         sendBroadcast(toggle, PERM_CONNECTIVITY);
         Log.i(TAG, "ScreenMirrorTileService clicked -> targetEnable=" + targetEnable);
 

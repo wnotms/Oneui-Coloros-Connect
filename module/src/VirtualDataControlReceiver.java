@@ -35,7 +35,8 @@ public final class VirtualDataControlReceiver extends BroadcastReceiver {
                     intent.getBooleanExtra(ScreenMirrorTileService.EXTRA_CONNECTED, false),
                     intent.getBooleanExtra(ScreenMirrorTileService.EXTRA_MIRRORING, false),
                     intent.getIntExtra(ScreenMirrorTileService.EXTRA_CAST_STATE, 0),
-                    intent.getStringExtra(ScreenMirrorTileService.EXTRA_PEER_NAME));
+                    intent.getStringExtra(ScreenMirrorTileService.EXTRA_PEER_NAME),
+                    intent.getStringExtra(ScreenMirrorTileService.EXTRA_PEER_ID));
             return;
         }
         if (VirtualDataEthService.ACTION_STOP.equals(action)) {

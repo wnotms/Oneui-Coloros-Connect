@@ -55,72 +55,34 @@ dist = ROOT / "dist"
 dist.mkdir(exist_ok=True)
 path = dist / "TabS9-OplusBluetooth-KSU.zip"
 
-CUSTOMIZE_SH = """#!/system/bin/sh
-[ "$(getprop ro.product.model)" = SM-X710 ] || abort "Requires SM-X710"
-[ "$(getprop ro.build.version.sdk)" = 35 ] || abort "Requires Android 15"
-chmod 0755 "$MODPATH/service.sh"
-chmod 0755 "$MODPATH/p2p_route.sh"
-chmod 0755 "$MODPATH/bin/tabs9_p2p_bridge"
-
-install_user0_apk() {
-    apk_path=$1
-    pkg=$2
-    min_vc=$3
-    force=$4
-    [ -f "$apk_path" ] || return 0
-    if [ "$force" != "1" ] && pm path --user 0 "$pkg" >/dev/null 2>&1; then
-        cur_vc=$(dumpsys package "$pkg" 2>/dev/null | grep -m1 "versionCode=" | sed -E 's/.*versionCode=([0-9]+).*/\\1/')
-        if [ -n "$cur_vc" ] && [ "$cur_vc" -ge "$min_vc" ] 2>/dev/null; then
-            ui_print "- Skipping $pkg (already installed v$cur_vc in user 0)"
-            return 0
-        fi
-    fi
-    ui_print "- Installing $pkg to user 0..."
-    apk_size=$(wc -c < "$apk_path" | tr -d '[:space:]')
-    if pm install --user 0 -r -S "$apk_size" < "$apk_path" >/dev/null 2>&1; then
-        ui_print "- Installed $pkg (user 0)"
-    else
-        ui_print "! Warning: pm install --user 0 failed for $pkg"
-    fi
-}
-
-if [ -d "$MODPATH/apk" ]; then
-    if [ "$(getprop sys.boot_completed)" = "1" ] && command -v pm >/dev/null 2>&1; then
-        install_user0_apk "$MODPATH/apk/OplusAccount_CN_9.9.401.apk" com.oplus.account 909401 0
-        install_user0_apk "$MODPATH/apk/NDSF_15.0.10.apk" com.oplus.ndsf 1500000010 0
-        install_user0_apk "$MODPATH/apk/OPSynergy_15.15.11.apk" com.oplus.linker 150150011 0
-        install_user0_apk "$MODPATH/apk/PadConnect_15.10.8.apk" com.oplus.padconnect 15010008 0
-        install_user0_apk "$MODPATH/apk/TabS9-OplusCompat.apk" local.tabs9.opluscompat 0 1
-    else
-        ui_print "! Boot not completed; install APKs manually after reboot"
-    fi
-    rm -rf "$MODPATH/apk"
-fi
-
-if [ "$(getprop sys.boot_completed)" = "1" ] && command -v dumpsys >/dev/null 2>&1; then
-    for pkg in local.tabs9.opluscompat com.heytap.accessory com.oplus.padconnect com.oplus.linker com.oplus.ndsf com.oplus.account; do
-        dumpsys deviceidle whitelist "+$pkg" >/dev/null 2>&1 || true
-    done
-fi
-
-ui_print "- Done. Enable 'Tab S9 OPPO Compat' in LSPosed Manager if first install, then reboot."
-"""
+# The APK digest covers both the exact supported version and its signing block.
+install_commands = []
+for filename, pkg, vc, digest in OEM_USER_APKS:
+    command = f"install_user0_apk {filename} {pkg} {vc} {digest}"
+    if pkg == "com.oplus.account":
+        install_commands.append(command + " || optional_account_failure")
+    else:
+        install_commands.append(command + f' || abort "Required {pkg} v{vc} installation failed"')
+compat_digest = hashlib.sha256(args.compat_apk.read_bytes()).hexdigest()
+install_commands.append(f'install_user0_apk TabS9-OplusCompat.apk local.tabs9.opluscompat 10101 {compat_digest}'
+                        ' || abort "Required Tab S9 compat APK installation failed"')
+customize = (ROOT / "native" / "customize.sh").read_text(encoding="utf-8")
+customize = customize.replace("@INSTALL_PACKAGES@", "\n".join(install_commands))
 
 with ZipFile(path, "w", compression=ZIP_DEFLATED) as module:
     module.writestr("module.prop", """id=tabs9_oplus_bluetooth
 name=Tab S9 OPPO Bluetooth
-version=1.1.0
-versionCode=10100
+version=1.1.1
+versionCode=10101
 author=Local Tab S9 Development
 description=All-in-one Tab S9 OPPO interconnectivity KSU module: mounts AccessoryFramework with LOCAL_MAC_ADDRESS, installs OPPO OEM APKs + TabS9-OplusCompat strictly into user 0, exempts interconnectivity/account packages from Android 15 background blocking, runs the zero-polling vdata0 <-> Wi-Fi P2P L3 bridge, and provides a fast KernelSU WebUI dashboard on SM-X710.
 """)
-    module.writestr("customize.sh", CUSTOMIZE_SH)
+    module.writestr("customize.sh", customize)
     route_script = ROOT / "native" / "p2p_route.sh"
     module.writestr("p2p_route.sh", route_script.read_text(encoding="utf-8"))
     module.writestr("service.sh", """#!/system/bin/sh
-# Event-driven startup: launch tabs9_p2p_bridge once and exit (zero background polling).
 MODDIR="${0%/*}"
-exec "$MODDIR/p2p_route.sh" restart_bridge
+"$MODDIR/p2p_route.sh" supervise >/dev/null 2>&1 &
 """)
     module.writestr("system/etc/permissions/privapp-permissions-tabs9-oplus.xml", """<?xml version="1.0" encoding="utf-8"?>
 <permissions>

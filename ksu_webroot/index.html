@@ -429,7 +429,7 @@
       if (window.apatch && !window.ksu) window.ksu = window.apatch;
       try { window.ksu && window.ksu.enableEdgeToEdge && window.ksu.enableEdgeToEdge(true); } catch (e) {}
 
-      const CACHE_KEY = "tabs9_webui_cache_v2";
+      const CACHE_KEY = "tabs9_webui_cache_v3";
       let cbSeq = 0;
       let staticInfo = { apkVer: "", macPerm: "" };
       let refreshing = false;
@@ -514,12 +514,14 @@
           setStat("dotBridge", "valBridge", "err", "未运行");
         }
 
-        if (s.eth9Up) {
-          if (s.p2pGw) {
-            setStat("dotNet", "valNet", "ok", "5G P2P · eth9 (" + s.p2pGw + ")");
-          } else {
-            setStat("dotNet", "valNet", "warn", "蓝牙模式 (eth9)");
-          }
+        if (s.eth9Up && s.transport === "p2p" && s.p2pGw) {
+          setStat("dotNet", "valNet", "ok", "5G P2P · eth9 (" + s.p2pGw + ")");
+        } else if (s.eth9Up && s.transport === "bluetooth") {
+          setStat("dotNet", "valNet", "ok", "蓝牙共享中 (eth9)");
+        } else if (s.transport === "unavailable") {
+          setStat("dotNet", "valNet", "warn", "网桥暂不可用，正在重连");
+        } else if (s.transport === "connecting" || s.eth9Up) {
+          setStat("dotNet", "valNet", "warn", "正在建立数据通道");
         } else {
           setStat("dotNet", "valNet", "", "未开启共享");
         }
@@ -558,6 +560,7 @@
         const script = [
           'echo "KSU_VER=$(grep "^version=" /data/adb/modules/tabs9_oplus_bluetooth/module.prop 2>/dev/null | cut -d= -f2)"',
           'echo "VDATA0=$(cat /sys/class/net/vdata0/flags 2>/dev/null)"',
+          'dumpsys -t 2 activity service local.tabs9.opluscompat/.VirtualDataEthService 2>/dev/null | sed -n "s/^[[:space:]]*TABS9_TRANSPORT=/TRANSPORT=/p"',
           'echo "ETH9=$(cat /sys/class/net/eth9/flags 2>/dev/null)"',
           'if [ -f /dev/.tabs9_vdata_route/active ]; then read -r gw ifc _ < /dev/.tabs9_vdata_route/active; echo "P2P_GW=$gw $ifc"; else echo "P2P_GW="; fi',
           'echo "ROUTE250=$(ip -4 route show table 250 2>/dev/null | grep "^default" | head -n1)"',
@@ -586,6 +589,7 @@
           ksuVer: kv.KSU_VER || "?",
           bridgePid: procs["tabs9_p2p_bridge"] || "",
           vdataUp: (parseInt(kv.VDATA0 || "0", 16) & 1) === 1,
+          transport: kv.TRANSPORT || "",
           eth9Up: (parseInt(kv.ETH9 || "0", 16) & 1) === 1,
           p2pGw: (kv.P2P_GW || "").trim(),
           route250: kv.ROUTE250 || "",
@@ -707,8 +711,8 @@
         const btn = $("btnRestartBridge");
         btn.disabled = true;
         try {
-          await exec('/data/adb/modules/tabs9_oplus_bluetooth/p2p_route.sh restart_bridge; sleep 0.6');
-          toast("已重启 P2P 网桥");
+          const result = await exec('/data/adb/modules/tabs9_oplus_bluetooth/p2p_route.sh restart_bridge');
+          toast(result.errno === 0 ? "已请求重启网桥" : "网桥当前未运行，等待自动恢复");
           await refreshStatus(false);
         } finally {
           btn.disabled = false;

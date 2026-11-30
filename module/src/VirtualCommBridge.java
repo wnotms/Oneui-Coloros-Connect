@@ -58,18 +58,7 @@ final class VirtualCommBridge {
     private final AtomicBoolean bridgeReceiverRegistered = new AtomicBoolean();
     private final AtomicBoolean tileReceiverRegistered = new AtomicBoolean();
     private final Object ethBindLock = new Object();
-    private boolean ethServiceBound;
-    private final ServiceConnection ethServiceConn = new ServiceConnection() {
-        @Override
-        public void onServiceConnected(ComponentName name, IBinder service) {
-            Log.i(TAG, "Bound to VirtualDataEthService (keep-alive active)");
-        }
-
-        @Override
-        public void onServiceDisconnected(ComponentName name) {
-            Log.w(TAG, "VirtualDataEthService disconnected unexpectedly");
-        }
-    };
+    private ServiceConnection ethBinding;
 
     private volatile Context appContext;
     private volatile ClassLoader appClassLoader;
@@ -616,31 +605,62 @@ final class VirtualCommBridge {
             }
             intent.putExtra(VirtualDataEthService.EXTRA_MTU, mtu);
             ctx.sendBroadcast(intent);
+            if (gatewayRequestId != null && peerBtAddress.equalsIgnoreCase(requestedPeer)
+                    && activeP2pGw != null && activeP2pIface != null) {
+                dispatchP2pGateway(activeP2pGw, activeP2pIface);
+            }
             Log.i(TAG, "Dispatched START to VirtualDataControlReceiver btAddr=" + peerBtAddress + " mtu=" + mtu);
         }, delayMs);
     }
 
     private void bindEthServiceKeepAlive(Context ctx) {
         synchronized (ethBindLock) {
-            if (ethServiceBound) return;
+            if (ethBinding != null) return;
             Intent bind = new Intent().setComponent(new ComponentName(
                     "local.tabs9.opluscompat", "local.tabs9.opluscompat.VirtualDataEthService"));
-            try {
-                if (ctx.bindService(bind, ethServiceConn, Context.BIND_AUTO_CREATE)) {
-                    ethServiceBound = true;
+            ServiceConnection connection = new ServiceConnection() {
+                private boolean disconnected;
+
+                @Override public void onServiceDisconnected(ComponentName name) {
+                    disconnected = true;
                 }
+
+                @Override public void onServiceConnected(ComponentName name, IBinder binder) {
+                    if (disconnected) {
+                        disconnected = false;
+                        restoreSharing(this, false);
+                    }
+                }
+
+                @Override public void onBindingDied(ComponentName name) {
+                    restoreSharing(this, true);
+                }
+            };
+            try {
+                if (ctx.bindService(bind, connection, Context.BIND_AUTO_CREATE)) ethBinding = connection;
             } catch (Throwable error) {
                 Log.w(TAG, "Could not bind VirtualDataEthService keep-alive", error);
             }
         }
     }
 
+    private void restoreSharing(ServiceConnection connection, boolean bindingDied) {
+        worker.post(() -> {
+            synchronized (ethBindLock) {
+                if (ethBinding != connection) return;
+                if (bindingDied) unbindEthServiceKeepAlive(appContext);
+            }
+            if (shareNetEnabled && oafConnected && dataCtrlReady) scheduleDataStart(0L, false);
+        });
+    }
+
     private void unbindEthServiceKeepAlive(Context ctx) {
         synchronized (ethBindLock) {
-            if (!ethServiceBound) return;
-            ethServiceBound = false;
+            ServiceConnection connection = ethBinding;
+            if (connection == null) return;
+            ethBinding = null;
             try {
-                ctx.unbindService(ethServiceConn);
+                ctx.unbindService(connection);
             } catch (Throwable ignored) {}
         }
     }
@@ -890,6 +910,7 @@ final class VirtualCommBridge {
     void onOafDisconnected(int errorCode) {
         worker.post(() -> {
             Log.i(TAG, "OAF disconnected code=" + errorCode);
+            ScreenMirrorBridge.getInstance().refreshConnectionAsync();
             oafConnected = false;
             handshakeDone = false;
             dataCtrlReady = false;

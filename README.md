@@ -1,4 +1,4 @@
-# OneUI - ColorOS Connect (`v1.1.0`)
+# OneUI - ColorOS Connect (`v1.1.1`)
 
 将 OPPO / 一加原厂平板跨屏互联生态移植到 **Samsung Galaxy Tab S9 Wi-Fi（`SM-X710`）**（One UI 7 / Android 15，需 KernelSU 与 LSPosed）。
 
@@ -91,7 +91,7 @@ python build_mac_module.py
 ```
 
 - 默认会校验并合入 `oem_apks/` 中的原厂 APK 与 `dist/TabS9-OplusCompat.apk`，生成一体化模块 **`dist/TabS9-OplusBluetooth-KSU.zip`**；
-- 如已安装原厂 APK、仅需打包系统模块与兼容层，可附加 `--no-oem-apks` 参数生成精简包。
+- 如已安装表中对应版本的原厂 APK，可附加 `--no-oem-apks` 生成精简包。刷入时会校验主用户已安装 APK 的 SHA-256。必需组件不匹配时，安装器会显示原因并终止。未安装 OPPO 账号组件时，精简包仍可用于附近互联。
 
 ### 3. 安装与启用
 
@@ -112,7 +112,7 @@ python build_mac_module.py
   ```
 - **路由脚本单元测试**（POSIX 环境）：
   ```bash
-  python3 -m unittest tests/test_route.py -v
+  python3 -m unittest discover -s tests -p "test_*.py" -v
   ```
 
 ---

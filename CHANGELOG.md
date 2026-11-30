@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.1.1 (2026-11-30)
+
+- Serialize gateway changes per ETH2 socket, preserve the next phone’s pending gateway, and restore network sharing after a service rebind or native bridge restart.
+- Report the active data transport in the WebUI and the sharing notification. Bluetooth becomes active once its data socket is ready.
+- Bind tile-initiated mirroring to the selected phone across unlock and asynchronous device refreshes.
+- Verify the supported OEM APKs during installation and the account signer before launch. Surface package manager failures and abort if a required package cannot be installed.
+
 ## v1.1.0 (2026-11-30)
 
 ### Features

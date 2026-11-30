@@ -131,8 +131,17 @@ case "$1" in
         done ;;
     apply) apply_route "$2" "$3" ;;
     clear) clear_route ;;
+    supervise)
+        delay=1
+        while [ ! -e "$MODDIR/disable" ] && [ ! -e "$MODDIR/remove" ]; do
+            started=$(date +%s)
+            "$MODDIR/bin/tabs9_p2p_bridge" "$MODDIR/p2p_route.sh" || :
+            if [ "$(($(date +%s) - started))" -ge 60 ]; then delay=1; fi
+            sleep "$delay"
+            if [ "$delay" -lt 32 ]; then delay=$((delay * 2)); fi
+        done ;;
     restart_bridge)
-        killall tabs9_p2p_bridge 2>/dev/null || true
-        "$MODDIR/bin/tabs9_p2p_bridge" "$MODDIR/p2p_route.sh" >/dev/null 2>&1 & ;;
+        # The boot supervisor is the sole launcher, including during retry backoff.
+        killall tabs9_p2p_bridge ;;
     *) exit 1 ;;
 esac

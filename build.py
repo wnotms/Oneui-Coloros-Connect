@@ -15,6 +15,8 @@ parser.add_argument("--odmf", type=Path, default=ROOT / "donor" / "pad-odmf",
                     help="ODMF files extracted from the matching ColorOS tablet firmware")
 args = parser.parse_args()
 jdk = args.sdk / "jdk" / "bin"
+if not (jdk / "javac.exe").is_file() and os.environ.get("JAVA_HOME"):
+    jdk = Path(os.environ["JAVA_HOME"]) / "bin"
 tools = args.sdk / "build-tools" / "35.0.0"
 android = args.sdk / "platforms" / "android-35" / "android.jar"
 module = ROOT / "module"
@@ -38,10 +40,10 @@ with tempfile.TemporaryDirectory(dir=ROOT) as work:
         if stub_sources:
             stub_classes = stage / "stubs"
             stub_classes.mkdir()
-            run(jdk / "javac.exe", "--release", "8", "-classpath", str(android),
+            run(jdk / "javac.exe", "-encoding", "UTF-8", "--release", "8", "-classpath", str(android),
                 "-d", stub_classes, *stub_sources)
             javac_cp.append(stub_classes)
-    run(jdk / "javac.exe", "--release", "8", "-classpath",
+    run(jdk / "javac.exe", "-encoding", "UTF-8", "--release", "8", "-classpath",
         os.pathsep.join(map(str, javac_cp)), "-d", classes, *(module / "src").glob("*.java"))
     d8_cmd = [tools / "d8.bat", "--min-api", "34", "--lib", android, "--classpath", args.api]
     if len(javac_cp) > 2:
