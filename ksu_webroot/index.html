@@ -336,6 +336,7 @@
         <span class="pill">跨屏互联</span>
         <span class="pill">互联服务</span>
         <span class="pill">分布式服务</span>
+        <span class="pill">跨设备文件</span>
         <span class="pill">OPPO 账号</span>
       </div>
     </section>
@@ -346,11 +347,22 @@
       </div>
       <div class="row">
         <div class="row-info">
+          <label class="row-title" for="swShareIpv6">通信共享 IPv6</label>
+          <div class="row-desc" id="ipv6Hint">开启后，手机的 P2P 链路提供可用 IPv6 时启用双栈。关闭后仅共享 IPv4。</div>
+          <div class="row-desc" id="ipv6Status" aria-live="polite"></div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="swShareIpv6" role="switch" aria-describedby="ipv6Hint" disabled />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="row">
+        <div class="row-info">
           <div class="row-title">高清手机投屏（1080p）</div>
           <div class="row-desc">解锁原厂 1080p 短边高清投屏（像素量约为 720p 的 2.25 倍）；关闭后切回 720p，下次发起投屏生效。</div>
         </div>
         <label class="switch">
-          <input type="checkbox" id="swHighResCast" checked />
+          <input type="checkbox" id="swHighResCast" checked disabled aria-label="高清手机投屏" />
           <span class="slider"></span>
         </label>
       </div>
@@ -360,7 +372,7 @@
           <div class="row-desc">将手机推送的应用接力提示转换为通知栏卡片；关闭后不再弹出应用接力通知。</div>
         </div>
         <label class="switch">
-          <input type="checkbox" id="swRelayNotif" checked />
+          <input type="checkbox" id="swRelayNotif" checked disabled aria-label="应用接力桥接通知" />
           <span class="slider"></span>
         </label>
       </div>
@@ -419,11 +431,18 @@
       if (window.apatch && !window.ksu) window.ksu = window.apatch;
       try { window.ksu && window.ksu.enableEdgeToEdge && window.ksu.enableEdgeToEdge(true); } catch (e) {}
 
-      const CACHE_KEY = "tabs9_webui_cache_v4";
+      const CACHE_KEY = "tabs9_webui_cache_v5";
+      const LIVE_POLL_MS = 2000;
       let cbSeq = 0;
       let staticInfo = { apkVer: "", macPerm: "" };
       let refreshing = false;
-      const prefQueues = Object.create(null);
+      let livePollTimer = null;
+      const switches = [
+        { id: "swShareIpv6", key: "tabs9_share_ipv6" },
+        { id: "swHighResCast", key: "tabs9_cast_high_res" },
+        { id: "swRelayNotif", key: "tabs9_notify_app_relay" }
+      ];
+      let ipv6StatusTimer;
 
       function exec(cmd) {
         return new Promise((resolve, reject) => {
@@ -504,13 +523,13 @@
           setStat("dotBridge", "valBridge", "err", "未运行");
         }
 
-        if (s.eth9Up && s.transport === "p2p" && s.p2pGw) {
+        if (s.eth9Up && s.p2pGw) {
           setStat("dotNet", "valNet", "ok", "5G P2P · eth9 (" + s.p2pGw + ")");
         } else if (s.eth9Up && s.transport === "bluetooth") {
           setStat("dotNet", "valNet", "ok", "蓝牙共享中 (eth9)");
-        } else if (s.transport === "unavailable") {
+        } else if (!s.eth9Up && s.transport === "unavailable") {
           setStat("dotNet", "valNet", "warn", "网桥暂不可用，正在重连");
-        } else if (s.transport === "connecting" || s.eth9Up) {
+        } else if (s.eth9Up || s.transport === "connecting") {
           setStat("dotNet", "valNet", "warn", "正在建立数据通道");
         } else {
           setStat("dotNet", "valNet", "", "未开启共享");
@@ -527,6 +546,7 @@
           ["跨屏互联", s.pidPad],
           ["互联服务", s.pidLnk],
           ["分布式服务", s.pidNdsf],
+          ["跨设备文件", s.pidDfs],
           ["OPPO 账号", s.pidAcct]
         ];
         const pills = $("procPills");
@@ -540,22 +560,23 @@
         pills.innerHTML = "";
         pills.appendChild(frag);
 
-        if (typeof s.highRes === "boolean") $("swHighResCast").checked = s.highRes;
-        if (typeof s.relayNotif === "boolean") $("swRelayNotif").checked = s.relayNotif;
       }
 
-      // Fast probe (~150ms): avoids ART `content call` JVMs & `dumpsys package`.
+      // Pure kernel/sysfs/file probe (~50-90ms): zero `dumpsys` Binder IPC so frozen One UI
+      // background processes can never cause a 2000ms timeout or stale network status.
       async function probeFast() {
+        const revisions = switches.map(s => s.revision);
         const script = [
-          'echo "KSU_VER=$(grep "^version=" /data/adb/modules/tabs9_oplus_bluetooth/module.prop 2>/dev/null | cut -d= -f2)"',
-          'echo "VDATA0=$(cat /sys/class/net/vdata0/flags 2>/dev/null)"',
-          'dumpsys -t 2 activity service local.tabs9.opluscompat/.VirtualDataEthService 2>/dev/null | sed -n "s/^[[:space:]]*TABS9_TRANSPORT=/TRANSPORT=/p"',
-          'echo "ETH9=$(cat /sys/class/net/eth9/flags 2>/dev/null)"',
-          'if [ -f /dev/.tabs9_vdata_route/active ]; then read -r gw ifc _ < /dev/.tabs9_vdata_route/active; echo "P2P_GW=$gw $ifc"; else echo "P2P_GW="; fi',
-          'echo "ROUTE250=$(ip -4 route show table 250 2>/dev/null | grep "^default" | head -n1)"',
+          'KSU_VER=""; while IFS= read -r l; do case "$l" in version=*) KSU_VER=${l#version=}; break;; esac; done < /data/adb/modules/tabs9_oplus_bluetooth/module.prop 2>/dev/null; echo "KSU_VER=$KSU_VER"',
+          'VDATA0=""; read -r VDATA0 < /sys/class/net/vdata0/flags 2>/dev/null; echo "VDATA0=$VDATA0"',
+          'ETH9=""; read -r ETH9 < /sys/class/net/eth9/flags 2>/dev/null; echo "ETH9=$ETH9"',
+          'TR=""; read -r TR < /data/user/0/local.tabs9.opluscompat/files/transport_state 2>/dev/null; echo "TRANSPORT=$TR"',
+          'if [ -s /dev/.tabs9_vdata_route/v6_active ]; then echo V6_ACTIVE=1; else echo V6_ACTIVE=0; fi',
+          'if [ -s /dev/.tabs9_vdata_route/active ]; then read -r gw ifc _ < /dev/.tabs9_vdata_route/active; echo "P2P_GW=$gw $ifc"; else echo "P2P_GW="; fi',
+          'if [ -s /dev/.tabs9_vdata_route/active ]; then echo "ROUTE250=$(ip -4 route show table 250 2>/dev/null | grep "^default" | head -n1)"; else echo "ROUTE250="; fi',
           'PREF=/data/user/0/local.tabs9.opluscompat/shared_prefs/appplatform_global.xml',
-          'if [ -f "$PREF" ]; then grep -E "tabs9_(notify_app_relay|cast_high_res)" "$PREF" 2>/dev/null | while IFS= read -r l; do echo "PREF=$l"; done; fi',
-          'ps -A -o PID,NAME 2>/dev/null | grep -E "tabs9_p2p_bridge|com\\.heytap\\.accessory|com\\.oplus\\.padconnect|com\\.oplus\\.linker|com\\.oplus\\.ndsf|com\\.oplus\\.account" | while read -r p n; do echo "PROC=$n:$p"; done'
+          'if [ -f "$PREF" ]; then grep -E "tabs9_(notify_app_relay|cast_high_res|share_ipv6)" "$PREF" 2>/dev/null | while IFS= read -r l; do echo "PREF=$l"; done; fi',
+          'ps -A -o PID,NAME 2>/dev/null | grep -E "tabs9_p2p_bridge|com\\.heytap\\.accessory|com\\.oplus\\.(padconnect|linker|ndsf|account|dfs)" | while read -r p n; do echo "PROC=$n:$p"; done'
         ].join("; ");
         const res = await exec(script);
         const kv = {};
@@ -566,7 +587,7 @@
             const parts = line.slice(5).split(":");
             if (parts.length === 2) procs[parts[0].trim()] = parts[1].trim();
           } else if (line.startsWith("PREF=")) {
-            const m = /name="(tabs9_[a-z_]+)">([^<]*)</.exec(line);
+            const m = /name="(tabs9_[a-z0-9_]+)">([^<]*)</.exec(line);
             if (m) prefs[m[1]] = m[2].trim();
           } else {
             const idx = line.indexOf("=");
@@ -574,23 +595,39 @@
           }
         });
 
+        const eth9Up = (parseInt(kv.ETH9 || "0", 16) & 1) === 1;
+        const p2pGw = (kv.P2P_GW || "").trim();
+        const rawTransport = kv.TRANSPORT || "";
+        const transport = (eth9Up && p2pGw) ? "p2p"
+          : eth9Up ? (rawTransport === "bluetooth" ? "bluetooth" : "connecting")
+          : (rawTransport === "unavailable" ? "unavailable" : "off");
         const state = {
           ksuVer: kv.KSU_VER || "?",
           bridgePid: procs["tabs9_p2p_bridge"] || "",
           vdataUp: (parseInt(kv.VDATA0 || "0", 16) & 1) === 1,
-          transport: kv.TRANSPORT || "",
-          eth9Up: (parseInt(kv.ETH9 || "0", 16) & 1) === 1,
-          p2pGw: (kv.P2P_GW || "").trim(),
+          transport: transport,
+          eth9Up: eth9Up,
+          p2pGw: p2pGw,
           route250: kv.ROUTE250 || "",
           pidAcc: procs["com.heytap.accessory"] || "",
           pidPad: procs["com.oplus.padconnect"] || "",
           pidLnk: procs["com.oplus.linker"] || "",
           pidNdsf: procs["com.oplus.ndsf"] || "",
-          pidAcct: procs["com.oplus.account"] || "",
-          highRes: !(prefs.tabs9_cast_high_res === "0" || prefs.tabs9_cast_high_res === "false"),
-          relayNotif: !(prefs.tabs9_notify_app_relay === "0" || prefs.tabs9_notify_app_relay === "false")
+          pidDfs: procs["com.oplus.dfs"] || "",
+          pidAcct: procs["com.oplus.account"] || ""
         };
         applyFastState(state);
+        switches.forEach((s, i) => {
+          if (s.writing || s.timer || s.revision !== revisions[i] || !kv.V6_ACTIVE) return;
+          s.saved = prefs[s.key] !== "0" && prefs[s.key] !== "false";
+          s.input.checked = s.saved;
+          s.input.disabled = false;
+          if (s.id === "swShareIpv6") {
+            $("ipv6Status").textContent = kv.V6_ACTIVE === "1" ? "当前已启用 IPv6 路由"
+              : state.transport === "p2p" ? "当前 P2P 共享使用 IPv4"
+              : state.transport === "bluetooth" ? "当前蓝牙共享使用 IPv4" : "当前未建立 P2P 共享";
+          }
+        });
         saveCache(state);
         return state;
       }
@@ -614,77 +651,131 @@
         saveCache({ apkVer: staticInfo.apkVer, macPerm: staticInfo.macPerm });
       }
 
-      async function refreshStatus(includePkg) {
+      async function refreshStatus(includePkg, silent) {
         if (refreshing) return;
         refreshing = true;
         const btn = $("btnRefresh");
-        btn.disabled = true;
-        btn.textContent = "刷新中...";
+        if (!silent) {
+          btn.disabled = true;
+          btn.textContent = "刷新中...";
+        }
         try {
           const fastP = probeFast();
-          const pkgP = includePkg ? probePackageInfo() : Promise.resolve();
+          // Run slower `dumpsys package` completely detached so UI is interactive immediately.
+          if (includePkg) {
+            probePackageInfo().catch(() => {});
+          }
           await fastP;
-          await pkgP;
         } catch (err) {
-          toast("读取状态失败: " + err.message);
+          if (!silent) toast("读取状态失败: " + err.message);
         } finally {
           refreshing = false;
-          btn.disabled = false;
-          btn.textContent = "刷新状态";
+          if (!silent) {
+            btn.disabled = false;
+            btn.textContent = "刷新状态";
+          }
         }
       }
 
-      function enqueuePref(key, enabled, onMsg, offMsg, cacheField) {
-        const prev = prefQueues[key] || Promise.resolve();
-        const task = prev.then(async () => {
-          const val = enabled ? "1" : "0";
-          const cmd = 'content call --uri content://com.oplus.appplatform.settings --method PUT_global --arg ' + key + ' --extra value:s:' + val;
-          const res = await exec(cmd);
-          if (res.errno === 0) {
-            const patch = {};
-            patch[cacheField] = enabled;
-            saveCache(patch);
-            toast(enabled ? onMsg : offMsg);
-          } else {
-            toast("设置失败: " + (res.stderr || res.errno));
-            refreshStatus(false);
-          }
-        });
-        prefQueues[key] = task.catch(() => {});
-        return task;
+      function startLivePoll() {
+        stopLivePoll();
+        livePollTimer = setInterval(() => {
+          if (!document.hidden && !refreshing) refreshStatus(false, true);
+        }, LIVE_POLL_MS);
       }
 
-      $("swHighResCast").addEventListener("change", (e) => {
-        enqueuePref("tabs9_cast_high_res", e.target.checked,
-          "已开启 1080p 高清投屏（下次投屏生效）",
-          "已切回 720p 投屏（下次投屏生效）", "highRes");
-      });
+      function stopLivePoll() {
+        if (livePollTimer) { clearInterval(livePollTimer); livePollTimer = null; }
+      }
 
-      $("swRelayNotif").addEventListener("change", (e) => {
-        enqueuePref("tabs9_notify_app_relay", e.target.checked,
-          "已开启通知", "已关闭通知", "relayNotif");
+      function updateIpv6Status(s) {
+        clearTimeout(ipv6StatusTimer);
+        const revision = s.revision;
+        ipv6StatusTimer = setTimeout(async () => {
+          try {
+            const res = await exec('if [ -s /dev/.tabs9_vdata_route/v6_active ]; then echo dual; ' +
+              'elif [ -s /dev/.tabs9_vdata_route/active ]; then echo v4; ' +
+              'elif [ -e /sys/class/net/eth9 ]; then echo local; else echo idle; fi');
+            if (revision !== s.revision || res.errno !== 0) return;
+            const labels = { dual: "当前已启用 IPv6 路由", v4: "当前 P2P 共享使用 IPv4",
+              local: "当前未启用 IPv6 路由", idle: "当前未建立 P2P 共享" };
+            const label = labels[res.stdout.trim()];
+            if (label) $("ipv6Status").textContent = label;
+          } catch (err) {
+            if (revision === s.revision) $("ipv6Status").textContent = "路由状态暂时不可用";
+          }
+        }, 700);
+      }
+
+      async function saveSwitch(s) {
+        clearTimeout(s.timer);
+        s.timer = 0;
+        if (s.writing) return;
+        s.writing = true;
+        try {
+          while (s.input.checked !== s.saved) {
+            const value = s.input.checked;
+            const revision = s.revision;
+            try {
+              const cmd = 'cmd activity broadcast --user 0 -f 0x10000000 ' +
+                '-n local.tabs9.opluscompat/.WebUiPreferenceReceiver --es key ' +
+                s.key + ' --es value ' + (value ? '1' : '0');
+              const res = await exec(cmd);
+              if (res.errno !== 0 || !/Broadcast completed: result=-1\b/.test(res.stdout)) {
+                throw new Error(res.stderr.trim() || "设置服务未确认");
+              }
+              s.saved = value;
+            } catch (error) {
+              if (revision === s.revision) {
+                s.input.checked = s.saved;
+                toast("设置失败：" + error.message);
+                break;
+              }
+            }
+          }
+        } finally {
+          s.writing = false;
+          // Ignore dashboard reads started before the last write completed.
+          ++s.revision;
+          if (s.id === "swShareIpv6") updateIpv6Status(s);
+        }
+      }
+
+      switches.forEach(s => {
+        s.input = $(s.id);
+        s.revision = 0;
+        s.input.addEventListener("change", () => {
+          ++s.revision;
+          // The native checkbox animates immediately; coalesce taps before calling Android.
+          clearTimeout(s.timer);
+          s.timer = setTimeout(() => saveSwitch(s), 140);
+        });
+      });
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          stopLivePoll();
+          switches.forEach(s => { if (s.timer) saveSwitch(s); });
+        } else {
+          refreshStatus(false, true);
+          startLivePoll();
+        }
+      });
+      window.addEventListener("focus", () => {
+        if (!document.hidden) refreshStatus(false, true);
       });
 
       $("btnRefresh").addEventListener("click", () => refreshStatus(true));
 
-      $("btnOpenHub").addEventListener("click", async () => {
-        const res = await exec('am start --user 0 -n com.oplus.padconnect/.ui.ConnectPadSettingsActivity');
-        if (res.errno !== 0) toast("打开失败: " + res.stderr);
-      });
-
-      $("btnOpenAccount").addEventListener("click", async () => {
-        const res = await exec('am start --user 0 -n local.tabs9.opluscompat/.AccountEntryActivity');
-        if (res.errno !== 0) toast("打开失败: " + res.stderr);
-      });
-
-      $("btnOpenQr").addEventListener("click", async () => {
-        const res = await exec('am start --user 0 -a com.oplus.padconnect.action.SHOW_OLD_CONNECT_DIALOG -n com.oplus.padconnect/.cast.ui.DeviceConnectActivity');
-        if (res.errno !== 0) toast("打开失败: " + res.stderr);
-      });
-
-      $("btnSysNotif").addEventListener("click", async () => {
-        const res = await exec('am start --user 0 -a android.settings.APP_NOTIFICATION_SETTINGS --es android.provider.extra.APP_PACKAGE com.oplus.linker');
-        if (res.errno !== 0) toast("打开失败: " + res.stderr);
+      [
+        ["btnOpenHub", "am start --user 0 -n com.oplus.padconnect/.ui.ConnectPadSettingsActivity"],
+        ["btnOpenAccount", "am start --user 0 -n local.tabs9.opluscompat/.AccountEntryActivity"],
+        ["btnOpenQr", "am start --user 0 -a com.oplus.padconnect.action.SHOW_OLD_CONNECT_DIALOG -n com.oplus.padconnect/.cast.ui.DeviceConnectActivity"],
+        ["btnSysNotif", "am start --user 0 -a android.settings.APP_NOTIFICATION_SETTINGS --es android.provider.extra.APP_PACKAGE com.oplus.linker"]
+      ].forEach(([id, cmd]) => {
+        $(id).addEventListener("click", async () => {
+          const res = await exec(cmd);
+          if (res.errno !== 0) toast("打开失败: " + res.stderr);
+        });
       });
 
       $("btnRestartBridge").addEventListener("click", async () => {
@@ -703,9 +794,14 @@
         const btn = $("btnRestartAll");
         btn.disabled = true;
         try {
-          await exec('am force-stop com.heytap.accessory; am force-stop com.oplus.padconnect; am force-stop com.oplus.linker; am force-stop com.oplus.ndsf; sleep 0.6; am start-foreground-service --user 0 -n com.heytap.accessory/com.oplus.pantaconnect.datatrans.platform.services.FrameworkService >/dev/null 2>&1 || true');
-          toast("已重启互联服务");
+          const result = await exec('am force-stop --user 0 com.heytap.accessory && am force-stop --user 0 com.oplus.padconnect && am force-stop --user 0 com.oplus.linker && am force-stop --user 0 com.oplus.ndsf && am force-stop --user 0 com.oplus.dfs && sleep 0.6 && am start-service --user 0 -n com.heytap.accessory/com.oplus.pantaconnect.datatrans.platform.services.FrameworkService');
+          if (result.errno !== 0 || /(?:Error|Exception)/i.test(result.stderr + result.stdout)) {
+            throw new Error(result.stderr || result.stdout || String(result.errno));
+          }
+          toast("已请求重启互联服务");
           setTimeout(() => refreshStatus(false), 1200);
+        } catch (error) {
+          toast("重启失败：" + error.message);
         } finally {
           btn.disabled = false;
         }
@@ -724,6 +820,10 @@
           'ip -4 addr show dev eth9 2>&1',
           'ip -4 addr show dev vdata0 2>&1',
           'ip -4 addr show 2>/dev/null | grep -A2 "p2p-" || echo "(无 p2p 接口)"',
+          'echo "=== 网桥流量（接口累计） ==="',
+          'for iface in eth9 vdata0; do ip -s link show dev "$iface" 2>/dev/null; done',
+          'echo "=== IPv6 路由（表 250） ==="',
+          'ip -6 route show table 250 2>/dev/null',
           'echo "=== p2p_gw ==="',
           'if [ -f /dev/.tabs9_vdata_route/active ]; then read -r gw ifc < /dev/.tabs9_vdata_route/active; echo "gw=$gw iface=$ifc"; else echo "(无状态文件)"; fi',
           'echo "=== ip rule (250) ==="',
@@ -769,7 +869,8 @@
         staticInfo.macPerm = cached.macPerm || "";
         applyFastState(cached);
       }
-      refreshStatus(true);
+      refreshStatus(true, false);
+      startLivePoll();
     })();
   </script>
 </body>

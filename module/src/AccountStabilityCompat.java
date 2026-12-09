@@ -297,10 +297,11 @@ final class AccountStabilityCompat {
         Class<?> acctWrapperClass = Class.forName("i9.b", false, loader);
         Class<?> acctManagerClass = Class.forName("i9.h", false, loader);
 
+        Class<?> acctInterfaceClass = Class.forName("i9.m", false, loader);
         Method getAccount = HookLookup.findDeclaredMethod(senselessClass, "i", acctWrapperClass);
         Method startSenselessAdv = senselessClass.getDeclaredMethod("p", String.class);
         Method isAccountLogin = acctWrapperClass.getDeclaredMethod("g");
-        Field implField = HookLookup.findDeclaredField(acctWrapperClass, "a", acctManagerClass, false);
+        Field implField = HookLookup.findDeclaredField(acctWrapperClass, "a", acctInterfaceClass, false);
         Method refreshAccount = HookLookup.findDeclaredMethod(acctManagerClass, "G", null, boolean.class);
 
         module.hook(acctManagerClass.getDeclaredConstructor()).intercept(chain -> {

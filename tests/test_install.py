@@ -86,6 +86,13 @@ esac; }
         (self.store / PACKAGE).write_text(PACKAGE)
         self.assertEqual(0, self.install(fail=PACKAGE).returncode)
 
+    def test_mismatched_payload_never_reaches_package_manager(self):
+        (self.payload / PACKAGE).write_text("unexpected-package")
+        result = self.install()
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("payload checksum mismatch", result.stdout)
+        self.assertFalse((self.store / "unexpected-package").exists())
+
     def test_boot_incomplete_fails_before_package_changes(self):
         self.assertNotEqual(0, self.install(booted="0").returncode)
         self.assertEqual([], list(self.store.iterdir()))

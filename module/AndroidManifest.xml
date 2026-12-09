@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="local.tabs9.opluscompat" android:versionCode="10301" android:versionName="1.3.1">
+    package="local.tabs9.opluscompat" android:versionCode="10302" android:versionName="1.3.2">
     <uses-sdk android:minSdkVersion="35" android:targetSdkVersion="35"/>
     <permission android:name="oplus.permission.OPLUS_COMPONENT_SAFE"
         android:protectionLevel="signature|knownSigner" android:knownCerts="@array/coloros_signer"/>
@@ -19,6 +19,7 @@
         <package android:name="com.heytap.accessory"/>
         <package android:name="com.oplus.ndsf"/>
         <package android:name="com.oplus.account"/>
+        <package android:name="com.oplus.dfs"/>
     </queries>
     <application android:label="Tab S9 · OPPO 设备互联兼容层"
         android:icon="@drawable/ic_launcher"
@@ -96,6 +97,7 @@
                 <action android:name="local.tabs9.opluscompat.ACTION_MIRROR_STATE"/>
             </intent-filter>
         </receiver>
+        <receiver android:name=".WebUiPreferenceReceiver" android:exported="false"/>
         <provider android:name=".AppPlatformSettingsProvider"
             android:authorities="com.oplus.appplatform.settings"
             android:exported="true"/>

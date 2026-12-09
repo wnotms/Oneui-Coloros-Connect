@@ -9,6 +9,7 @@
 | `OPSynergy_15.15.11.apk` | `com.oplus.linker` | `15.15.11` | 设备互联服务（应用接力 / 协同核心） |
 | `NDSF_15.0.10.apk` | `com.oplus.ndsf` | `15.0.10` | 分布式安全与同账号校验服务 |
 | `OplusAccount_CN_9.9.401.apk` | `com.oplus.account` | `CN_9.9.401_2fa6ed7` | OPPO / 欢太账号组件 |
+| `DFS_15.1.0.apk` | `com.oplus.dfs` | `15.1.0_3bcf1d7` | 跨端文件管理服务（第一阶段支持手机浏览/管理平板文件） |
 
 > 注：本仓库不分发原厂闭源 APK（`.apk` 已加入 `.gitignore`），请自行从对应固件提取并核对 SHA-256。
 

@@ -9,8 +9,8 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 ROOT = Path(__file__).resolve().parent
 IS_WINDOWS = os.name == "nt"
-MODULE_VERSION = "1.3.1"
-MODULE_VERSION_CODE = "10301"
+MODULE_VERSION = "1.3.2"
+MODULE_VERSION_CODE = "10302"
 
 APK_SHA256 = "9a8527949a5c4eda363390403954efd85aa4eb960b044b96a7be873ccec5503c"
 DEFAULT_ACC_APK = ROOT / "oem_apks" / "AccessoryFramework_15.6.45.apk"
@@ -27,6 +27,8 @@ OEM_USER_APKS = (
      "8d2a6a3b31471420a9501c6d6b768f56c6f298bbfe7a17360337533e3c4ca03f"),
     ("PadConnect_15.10.8.apk", "com.oplus.padconnect", "15010008",
      "192860ff3e2a73b0e4f3a2105fc11bbe42f6378d605c84a50735cc7d813cd913"),
+    ("DFS_15.1.0.apk", "com.oplus.dfs", "15001000",
+     "f84cbd2860d5fc161f503010d3448554c66bae6d90cbc2112532ba650703a0db"),
 )
 
 
@@ -75,6 +77,25 @@ BRIDGE_HEADERS = (
 )
 
 
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+SYSCONFIG_PACKAGES = (
+    "com.heytap.accessory",
+    "com.oplus.padconnect",
+    "com.oplus.linker",
+    "com.oplus.ndsf",
+    "com.oplus.account",
+    "com.oplus.dfs",
+    "local.tabs9.opluscompat",
+)
+
+
 def compile_native_bridge(ndk_dir, srcs, dst):
     clang = find_ndk_clang(ndk_dir)
     cmd = [str(clang), "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(dst), *(str(s) for s in srcs)]
@@ -100,20 +121,15 @@ def main():
 
     bridge_bin = ROOT / "native" / "tabs9_p2p_bridge"
     newest_src_mtime = max(p.stat().st_mtime for p in (*BRIDGE_SOURCES, *BRIDGE_HEADERS))
-    need_compile = args.compile_bridge or not bridge_bin.is_file() or (
-        newest_src_mtime > bridge_bin.stat().st_mtime and find_ndk(args.ndk) is not None
-    )
-    if need_compile:
+    if args.compile_bridge or not bridge_bin.is_file() or newest_src_mtime > bridge_bin.stat().st_mtime:
         ndk = find_ndk(args.ndk)
         if not ndk:
-            if not bridge_bin.is_file():
-                parser.error(f"Missing compiled bridge binary: {bridge_bin} (pass --ndk or set ANDROID_NDK_HOME)")
-        else:
-            compile_native_bridge(ndk, BRIDGE_SOURCES, bridge_bin)
+            parser.error("The native bridge needs recompilation; pass --ndk or set ANDROID_NDK_HOME")
+        compile_native_bridge(ndk, BRIDGE_SOURCES, bridge_bin)
 
     if not args.apk.is_file():
         parser.error(f"Missing AccessoryFramework APK: {args.apk}")
-    if hashlib.sha256(args.apk.read_bytes()).hexdigest() != APK_SHA256:
+    if sha256_file(args.apk) != APK_SHA256:
         parser.error("Expected the verified OPD2404 C.23 AccessoryFramework 15.6.45 APK")
     if not args.compat_apk.is_file():
         parser.error(f"Missing compat APK: {args.compat_apk} (run build.py first)")
@@ -124,7 +140,7 @@ def main():
             oem_path = args.oem_dir / filename
             if not oem_path.is_file():
                 parser.error(f"Missing OEM APK: {oem_path} (pass --no-oem-apks for slim build)")
-            actual_sha = hashlib.sha256(oem_path.read_bytes()).hexdigest()
+            actual_sha = sha256_file(oem_path)
             if actual_sha != expected_sha:
                 parser.error(f"SHA256 mismatch for {oem_path}: {actual_sha} != {expected_sha}")
             bundled_oem.append((oem_path, filename, pkg, vc))
@@ -139,9 +155,11 @@ def main():
         command = f"install_user0_apk {filename} {pkg} {vc} {digest}"
         if pkg == "com.oplus.account":
             install_commands.append(command + " || optional_account_failure")
+        elif pkg == "com.oplus.dfs":
+            install_commands.append(command + " || optional_dfs_failure")
         else:
             install_commands.append(command + f' || abort "Required {pkg} v{vc} installation failed"')
-    compat_digest = hashlib.sha256(args.compat_apk.read_bytes()).hexdigest()
+    compat_digest = sha256_file(args.compat_apk)
     install_commands.append(
         f'install_user0_apk TabS9-OplusCompat.apk local.tabs9.opluscompat {MODULE_VERSION_CODE} {compat_digest}'
         ' || abort "Required Tab S9 compat APK installation failed"'
@@ -178,28 +196,16 @@ MODDIR="${0%/*}"
     </privapp-permissions>
 </permissions>
 """)
-        module.writestr("system/etc/sysconfig/sysconfig-tabs9-oplus.xml", """<?xml version="1.0" encoding="utf-8"?>
-<config>
-    <allow-in-power-save package="com.heytap.accessory"/>
-    <allow-in-power-save-except-idle package="com.heytap.accessory"/>
-    <allow-in-data-usage-save package="com.heytap.accessory"/>
-    <allow-in-power-save package="com.oplus.padconnect"/>
-    <allow-in-power-save-except-idle package="com.oplus.padconnect"/>
-    <allow-in-data-usage-save package="com.oplus.padconnect"/>
-    <allow-in-power-save package="com.oplus.linker"/>
-    <allow-in-power-save-except-idle package="com.oplus.linker"/>
-    <allow-in-data-usage-save package="com.oplus.linker"/>
-    <allow-in-power-save package="com.oplus.ndsf"/>
-    <allow-in-power-save-except-idle package="com.oplus.ndsf"/>
-    <allow-in-data-usage-save package="com.oplus.ndsf"/>
-    <allow-in-power-save package="com.oplus.account"/>
-    <allow-in-power-save-except-idle package="com.oplus.account"/>
-    <allow-in-data-usage-save package="com.oplus.account"/>
-    <allow-in-power-save package="local.tabs9.opluscompat"/>
-    <allow-in-power-save-except-idle package="local.tabs9.opluscompat"/>
-    <allow-in-data-usage-save package="local.tabs9.opluscompat"/>
-</config>
-""")
+        sysconfig_lines = "\n".join(
+            f'    <allow-in-power-save package="{p}"/>\n'
+            f'    <allow-in-power-save-except-idle package="{p}"/>\n'
+            f'    <allow-in-data-usage-save package="{p}"/>'
+            for p in SYSCONFIG_PACKAGES
+        )
+        module.writestr(
+            "system/etc/sysconfig/sysconfig-tabs9-oplus.xml",
+            f'<?xml version="1.0" encoding="utf-8"?>\n<config>\n{sysconfig_lines}\n</config>\n',
+        )
         webroot_index = ROOT / "ksu_webroot" / "index.html"
         if not webroot_index.is_file():
             parser.error(f"Missing WebUI index: {webroot_index}")

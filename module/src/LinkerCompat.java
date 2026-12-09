@@ -32,7 +32,7 @@ public final class LinkerCompat extends XposedModule {
             "com.heytap.accessory", "com.oplus.pantaconnect.datatrans.platform.services.FrameworkService");
     private static final Set<String> CLIENTS = new HashSet<>(Arrays.asList(
             "com.oplus.linker", "com.heytap.accessory", "com.oplus.padconnect", "com.oplus.ndsf",
-            "com.oplus.account"));
+            "com.oplus.account", "com.oplus.dfs"));
     private final ServiceConnection frameworkConnection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {}
         @Override public void onServiceDisconnected(ComponentName name) {}
@@ -103,11 +103,15 @@ public final class LinkerCompat extends XposedModule {
                 new P2pGroupSetup().install(this, loader);
                 adaptPadQrModel(loader);
                 new P2pMirrorCompletion().install(this, loader);
+                DfsCompat.installInAccessory(this, loader);
                 new AccountStabilityCompat().installInAccessory(this, loader);
             }
             if ("com.oplus.ndsf".equals(param.getPackageName())) {
                 adaptSettingsObservers(true);
                 new AccountStabilityCompat().installInNdsf(this, loader);
+            }
+            if ("com.oplus.dfs".equals(param.getPackageName())) {
+                new DfsCompat().install(this, loader);
             }
         } catch (ReflectiveOperationException | LinkageError e) {
             log(Log.ERROR, TAG, "Loading ColorOS classes in " + param.getPackageName(), e);

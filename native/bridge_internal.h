@@ -14,7 +14,6 @@
 #define RA_REFRESH_INTERVAL_SEC 600
 #define BRIDGE_PORT 19949
 #define APP_DIR "/data/user/0/local.tabs9.opluscompat"
-#define ROUTE_V6_STATE "/dev/.tabs9_vdata_route/v6_active"
 #define SOCKET_PREFIX "tabs9.vdata."
 #define REQUEST_ID_LEN 16
 
@@ -54,6 +53,9 @@ struct eth_session {
     int p2p_active;
     int p2p_v6_active;
     int stopping;
+    pthread_mutex_t ra_mtx;
+    uint64_t tun_packets, tun_bytes, tap_packets, tap_bytes, bt_packets, bt_bytes;
+    uint64_t write_drops;
     pthread_mutex_t cfd_write_mtx;
     pthread_mutex_t eth_write_mtx;
 };
@@ -67,14 +69,17 @@ uint16_t icmpv6_csum(const uint8_t src[16], const uint8_t dst[16],
 int is_nonzero_bytes(const uint8_t *buf, size_t n);
 int is_local_or_multicast_dst(const uint8_t dst[4]);
 int is_local_or_multicast_dst6(const uint8_t dst[16]);
-void rewrite_ipv4_addr(uint8_t *pkt, size_t len, int is_src,
+size_t ipv4_length(const uint8_t *pkt, size_t available);
+int rewrite_ipv4_addr(uint8_t *pkt, size_t len, int is_src,
                        const uint8_t old_ip[4], const uint8_t new_ip[4]);
+size_t ipv6_length(const uint8_t *pkt, size_t available);
 int rewrite_ipv6_prefix(uint8_t *pkt, size_t len, int is_src,
                         const uint8_t old_prefix[8], const uint8_t new_prefix[8]);
 
 /* bridge_l2.c */
 void eth_send_ra(struct eth_session *s, const uint8_t dst_mac[6],
                  const uint8_t dst_ip6[16], uint16_t router_lifetime);
+void eth_refresh_ra(struct eth_session *s, const uint8_t dst_mac[6], const uint8_t dst_ip6[16]);
 int eth_try_handle_ndp(struct eth_session *s, const uint8_t *pkt, size_t len);
 void eth_handle_arp(struct eth_session *s, const uint8_t *pkt, size_t len);
 int eth_try_handle_dhcp(struct eth_session *s, const uint8_t *pkt, size_t len, size_t ihl);

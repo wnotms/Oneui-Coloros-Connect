@@ -6,10 +6,13 @@ import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothSocket;
 import android.content.Context;
 import android.content.Intent;
+import android.database.ContentObserver;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Binder;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
@@ -75,13 +78,20 @@ public final class VirtualDataEthService extends Service {
 
     private static final class P2pTarget {
         final String gw, iface, gw6, peer, id;
+        final boolean useIpv6;
 
-        P2pTarget(String gw, String iface, String gw6, String peer, String id) {
+        P2pTarget(String gw, String iface, String gw6, String peer, String id, boolean allowIpv6) {
             this.gw = gw;
             this.iface = iface;
             this.gw6 = gw6;
             this.peer = peer;
             this.id = id;
+            this.useIpv6 = allowIpv6 && !gw6.isEmpty();
+        }
+
+        P2pTarget withIpv6Policy(boolean allow) {
+            return useIpv6 == (allow && !gw6.isEmpty()) ? this
+                    : new P2pTarget(gw, iface, gw6, peer, id, allow);
         }
     }
 
@@ -94,7 +104,8 @@ public final class VirtualDataEthService extends Service {
 
     private static final class EthSession {
         final String peer;
-        final String[] dns;
+        final byte[][] dns4;
+        final byte[] dns6;
         final int mtu;
         final Object writeLock = new Object();
         volatile PacketSink btSink;
@@ -108,7 +119,8 @@ public final class VirtualDataEthService extends Service {
 
         EthSession(String peer, String[] dns, int mtu) {
             this.peer = peer;
-            this.dns = dns;
+            dns4 = resolveDnsPair(dns);
+            dns6 = resolveDns6(dns);
             this.mtu = mtu;
         }
     }
@@ -125,6 +137,30 @@ public final class VirtualDataEthService extends Service {
     private volatile boolean p2pHighSpeedActive;
     private volatile EthSession session;
     private P2pTarget pendingP2p;
+    private boolean allowIpv6;
+    private final ContentObserver ipv6Observer = new ContentObserver(new Handler(Looper.getMainLooper())) {
+        @Override public void onChange(boolean selfChange) {
+            refreshIpv6Policy();
+        }
+    };
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        getContentResolver().registerContentObserver(CompatPrefs.SETTINGS_URI.buildUpon()
+                .appendPath("global").appendPath(CompatPrefs.KEY_SHARE_IPV6).build(), false, ipv6Observer);
+        refreshIpv6Policy();
+    }
+
+    private synchronized void refreshIpv6Policy() {
+        allowIpv6 = CompatSupport.getGlobalBoolean(this, CompatPrefs.KEY_SHARE_IPV6, true);
+        if (pendingP2p != null) pendingP2p = pendingP2p.withIpv6Policy(allowIpv6);
+        EthSession current = session;
+        if (current != null && current.p2pTarget != null) {
+            current.p2pTarget = current.p2pTarget.withIpv6Policy(allowIpv6);
+            dispatchP2pCommand(current);
+        }
+    }
 
     static boolean isServiceRunning() {
         return sRunning;
@@ -189,6 +225,7 @@ public final class VirtualDataEthService extends Service {
     @Override
     public void onDestroy() {
         Log.i(TAG, "VirtualDataEthService.onDestroy");
+        getContentResolver().unregisterContentObserver(ipv6Observer);
         stopSession();
         CommShareTileService.notifyServiceStateChanged(this);
         ctlExecutor.shutdownNow();
@@ -197,13 +234,13 @@ public final class VirtualDataEthService extends Service {
 
     private synchronized void startSession(String btAddr, String[] dnsList, int mtu) {
         EthSession previous = session;
-        if (previous != null && previous.peer.equalsIgnoreCase(btAddr)) {
-            return;
-        }
+        EthSession current = new EthSession(btAddr, dnsList, mtu);
+        boolean samePeer = previous != null && previous.peer.equalsIgnoreCase(btAddr);
+        if (samePeer && previous.mtu == mtu && Arrays.deepEquals(previous.dns4, current.dns4)
+                && Arrays.equals(previous.dns6, current.dns6)) return;
         P2pTarget requested = pendingP2p;
+        if (samePeer) current.p2pTarget = previous.p2pTarget;
         stopSession();
-
-        EthSession current = new EthSession(btAddr, dnsList, Math.min(mtu, DEFAULT_MTU));
         if (requested != null && current.peer.equalsIgnoreCase(requested.peer)) {
             current.p2pTarget = requested;
         } else {
@@ -211,6 +248,7 @@ public final class VirtualDataEthService extends Service {
         }
         session = current;
         sRunning = true;
+        publishTransportStateFile();
         current.ethThread = new Thread(() -> runEthSessionLoop(current), "TabS9-VData-Eth");
         current.btThread = new Thread(() -> runBluetoothLoop(current), "TabS9-VData-BT");
         current.ethThread.start();
@@ -224,6 +262,7 @@ public final class VirtualDataEthService extends Service {
         pendingP2p = null;
         sRunning = false;
         p2pHighSpeedActive = false;
+        publishTransportStateFile();
         if (previous == null) return;
         previous.ready = false;
         previous.out = null;
@@ -247,7 +286,7 @@ public final class VirtualDataEthService extends Service {
                 && !TextUtils.isEmpty(peer) && !TextUtils.isEmpty(id);
         String cleanGw6 = CompatSupport.isValidP2pGateway6(gw6) ? CompatSupport.stripIpv6Zone(gw6) : "";
         EthSession current = session;
-        P2pTarget next = enable ? new P2pTarget(gw.trim(), iface.trim(), cleanGw6, peer, id) : null;
+        P2pTarget next = enable ? new P2pTarget(gw.trim(), iface.trim(), cleanGw6, peer, id, allowIpv6) : null;
         if (next == null && (TextUtils.isEmpty(id) || TextUtils.isEmpty(peer))) return;
         if (current == null || !current.peer.equalsIgnoreCase(peer)) {
             if (next == null && (pendingP2p == null || !pendingP2p.id.equals(id))) return;
@@ -269,7 +308,8 @@ public final class VirtualDataEthService extends Service {
         OutputStream out = current.out;
         ctlExecutor.execute(() -> {
             try {
-                byte[] payload = target == null ? null : encodeP2pPayload(target.gw, target.iface, target.gw6);
+                byte[] payload = target == null ? null : encodeP2pPayload(target.gw, target.iface,
+                        target.useIpv6 ? target.gw6 : "");
                 synchronized (current.writeLock) {
                     if (out != current.out || !current.ready) return;
                     writeFrame(out, target == null ? ETH_MSG_CLEAR_P2P : ETH_MSG_SET_P2P,
@@ -301,8 +341,8 @@ public final class VirtualDataEthService extends Service {
                 OutputStream out = new BufferedOutputStream(sock.getOutputStream(), 65536);
                 DataInputStream in = new DataInputStream(new BufferedInputStream(sock.getInputStream(), 65536));
 
-                byte[][] dnsPair = resolveDnsPair(current.dns);
-                byte[] dns6 = resolveDns6(current.dns);
+                byte[][] dnsPair = current.dns4;
+                byte[] dns6 = current.dns6;
                 byte[] handshake = new byte[32];
                 handshake[0] = 'E';
                 handshake[1] = 'T';
@@ -328,6 +368,7 @@ public final class VirtualDataEthService extends Service {
                     current.out = out;
                     current.ready = true;
                     failures = 0;
+                    publishTransportStateFile();
                     dispatchP2pCommand(current);
                     notifyAll();
                 }
@@ -355,6 +396,7 @@ public final class VirtualDataEthService extends Service {
                                     synchronized (this) {
                                         if (current.btSink == sink) {
                                             current.btSink = null;
+                                            publishTransportStateFile();
                                             CompatSupport.closeQuietly(current.bluetooth);
                                         }
                                     }
@@ -372,6 +414,7 @@ public final class VirtualDataEthService extends Service {
                             P2pTarget completed = attempt.commands.acknowledge(active);
                             p2pHighSpeedActive = active && completed != null;
                             if (p2pHighSpeedActive) {
+                                Log.i(TAG, "P2P gateway applied, IPv6 gateway requested=" + completed.useIpv6);
                                 current.btSink = null;
                                 CompatSupport.closeQuietly(current.bluetooth);
                                 current.bluetooth = null;
@@ -379,6 +422,7 @@ public final class VirtualDataEthService extends Service {
                                 failedId = completed.id;
                                 current.p2pTarget = null;
                             }
+                            publishTransportStateFile();
                             dispatchP2pCommand(current);
                             notifyAll();
                         }
@@ -403,6 +447,7 @@ public final class VirtualDataEthService extends Service {
                         current.btSink = null;
                         CompatSupport.closeQuietly(current.bluetooth);
                         current.bluetooth = null;
+                        publishTransportStateFile();
                         notifyAll();
                     }
                 }
@@ -452,6 +497,7 @@ public final class VirtualDataEthService extends Service {
                         if (session != current || !current.ready || p2pHighSpeedActive || current.bluetooth != sock) continue;
                         current.btSink = sink;
                         failures = 0;
+                        publishTransportStateFile();
                     }
                     final PacketSink published = sink;
                     tap.runRxLoop(btIn, rxSink, () -> session == current && current.btSink == published);
@@ -463,6 +509,7 @@ public final class VirtualDataEthService extends Service {
                     synchronized (this) {
                         if (sink != null && current.btSink == sink) {
                             current.btSink = null;
+                            publishTransportStateFile();
                         }
                         if (current.bluetooth == sock) current.bluetooth = null;
                     }
@@ -559,6 +606,21 @@ public final class VirtualDataEthService extends Service {
         return session.btSink == null ? "connecting" : "bluetooth";
     }
 
+    /** Persists 1-word transport state so KernelSU WebUI reads it in <1ms without dumpsys Binder IPC. */
+    private void publishTransportStateFile() {
+        String state = transportState();
+        try {
+            java.io.File dir = getFilesDir();
+            if (dir == null) return;
+            java.io.File tmp = new java.io.File(dir, "transport_state.tmp");
+            java.io.File dst = new java.io.File(dir, "transport_state");
+            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp)) {
+                fos.write(state.getBytes(StandardCharsets.US_ASCII));
+            }
+            if (!tmp.renameTo(dst)) tmp.delete();
+        } catch (Throwable ignored) {}
+    }
+
     @Override
     protected void dump(FileDescriptor fd, PrintWriter writer, String[] args) {
         writer.println("TABS9_TRANSPORT=" + transportState());
@@ -622,7 +684,7 @@ public final class VirtualDataEthService extends Service {
         String clean = CompatSupport.stripIpv6Zone(raw);
         if (clean.isEmpty() || !clean.contains(":")) return null;
         try {
-            InetAddress addr = InetAddress.getByName(clean);
+            InetAddress addr = android.net.InetAddresses.parseNumericAddress(clean);
             if (!(addr instanceof Inet6Address)) return null;
             if (addr.isAnyLocalAddress() || addr.isLoopbackAddress()
                     || addr.isLinkLocalAddress() || addr.isMulticastAddress()
@@ -642,7 +704,7 @@ public final class VirtualDataEthService extends Service {
         String trimmed = raw.trim();
         if (!trimmed.contains(".") || trimmed.contains(":")) return null;
         try {
-            InetAddress addr = InetAddress.getByName(trimmed);
+            InetAddress addr = android.net.InetAddresses.parseNumericAddress(trimmed);
             if (!(addr instanceof Inet4Address)) return null;
             byte[] b = addr.getAddress();
             int o0 = b[0] & 0xFF;

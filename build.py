@@ -110,8 +110,6 @@ def main():
     if api_jar is not None and not api_jar.is_file():
         parser.error(f"Missing libxposed API jar: {api_jar}")
     if not args.compile_only:
-        if not api_jar:
-            parser.error("Missing libxposed API jar; pass --api or place libxposed-api-102.jar in libs/")
         if not args.framework or not args.framework.is_file():
             parser.error("Missing --framework oplus-framework.jar (use --compile-only to verify sources without donor blobs)")
         if not (args.odmf / "javalib" / "odmf.jar").is_file():
@@ -186,7 +184,7 @@ def main():
                 dest.write(args.odmf / "lib64" / library, f"lib/arm64-v8a/{library}")
             dest.writestr("META-INF/xposed/java_init.list", "local.tabs9.opluscompat.LinkerCompat\n")
             dest.writestr("META-INF/xposed/scope.list",
-                          "com.oplus.linker\ncom.heytap.accessory\ncom.oplus.padconnect\ncom.oplus.ndsf\ncom.oplus.account\n")
+                          "com.oplus.linker\ncom.heytap.accessory\ncom.oplus.padconnect\ncom.oplus.ndsf\ncom.oplus.account\ncom.oplus.dfs\n")
             dest.writestr("META-INF/xposed/module.prop", "minApiVersion=102\ntargetApiVersion=102\nstaticScope=true\n")
         aligned = stage / "aligned.apk"
         run(zipalign, "-f", "4", apk, aligned)

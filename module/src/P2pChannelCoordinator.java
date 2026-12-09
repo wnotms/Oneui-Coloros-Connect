@@ -1,10 +1,14 @@
 package local.tabs9.opluscompat;
 
+import android.app.AlarmManager;
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.hardware.display.DisplayManager;
+import android.view.Display;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -60,7 +64,10 @@ final class P2pChannelCoordinator {
     private final AtomicBoolean networkListenersRegistered = new AtomicBoolean();
     private final AtomicBoolean bridgeReceiverRegistered = new AtomicBoolean();
 
-    private volatile boolean p2pRequestedByVcomm;
+    // Only the worker operates on the device that it actually requested.
+    private Object ownedPhone;
+    private long requestGeneration;
+    private long screenOffSince;
     private volatile boolean p2pChannelRequested;
     private volatile String activeP2pIface;
     private volatile String activeLocalP2pMac;
@@ -80,7 +87,9 @@ final class P2pChannelCoordinator {
     private int p2pNegotiationAttempts;
 
     private final Runnable p2pMonitorTask = this::evaluateP2pState;
-    private final Runnable screenOffDowngradeTask = this::downgradeP2pForScreenOff;
+    private static final String ACTION_DOWNGRADE = "local.tabs9.opluscompat.action.SCREEN_OFF_DEADLINE";
+    private AlarmManager alarms;
+    private PendingIntent downgradeIntent;
 
     P2pChannelCoordinator(Host host, Handler worker) {
         this.host = host;
@@ -95,6 +104,7 @@ final class P2pChannelCoordinator {
         } catch (Throwable ignored) {
             screenOff = false;
         }
+        if (screenOff && screenOffSince == 0) screenOffSince = SystemClock.elapsedRealtime();
         ensureNetworkEventListeners(ctx);
         ensureBridgeFailedReceiver(ctx);
     }
@@ -118,21 +128,20 @@ final class P2pChannelCoordinator {
     }
 
     void onSharingStarted() {
+        requestGeneration++;
         bridgeRetryAfter = 0L;
         p2pPausedForScreenOff = false;
         p2pChannelRequested = false;
         activeP2pGw = null;
         activeP2pGw6 = null;
         startHighSpeedP2pFlow();
-        if (screenOff) {
-            worker.removeCallbacks(screenOffDowngradeTask);
-            worker.postDelayed(screenOffDowngradeTask, SCREEN_OFF_P2P_DOWNGRADE_MS);
-        }
+        if (screenOff) scheduleScreenOffDowngrade();
     }
 
     boolean stopAndReleaseForUserOff() {
+        requestGeneration++;
         worker.removeCallbacks(p2pMonitorTask);
-        worker.removeCallbacks(screenOffDowngradeTask);
+        cancelScreenOffDowngrade();
         boolean hadP2p = p2pChannelRequested || activeP2pGw != null;
         p2pPausedForScreenOff = false;
         p2pNegotiationAttempts = 0;
@@ -148,13 +157,14 @@ final class P2pChannelCoordinator {
         bridgeRetryAfter = 0L;
         p2pNegotiationAttempts = 0;
         p2pPausedForScreenOff = false;
-        p2pRequestedByVcomm = false;
+        requestGeneration++;
+        ownedPhone = null;
         p2pChannelRequested = false;
         activeP2pGw = null;
         activeP2pGw6 = null;
         activeP2pIface = null;
         worker.removeCallbacks(p2pMonitorTask);
-        worker.removeCallbacks(screenOffDowngradeTask);
+        cancelScreenOffDowngrade();
         dispatchP2pGateway("", "", "");
     }
 
@@ -275,15 +285,72 @@ final class P2pChannelCoordinator {
         host.sendDataChannelControl(2, true, false);
     }
 
+    private void scheduleScreenOffDowngrade() {
+        long deadline = screenOffSince + SCREEN_OFF_P2P_DOWNGRADE_MS;
+        if (SystemClock.elapsedRealtime() >= deadline) {
+            downgradeP2pForScreenOff();
+        } else {
+            if (alarms.canScheduleExactAlarms()) {
+                try {
+                    alarms.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, deadline, downgradeIntent);
+                    return;
+                } catch (SecurityException e) {
+                    Log.w(TAG, "Exact alarm access changed while scheduling screen-off downgrade", e);
+                }
+            }
+            alarms.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, deadline, downgradeIntent);
+        }
+    }
+
+    private void cancelScreenOffDowngrade() {
+        if (alarms == null) return;
+        if (downgradeIntent != null) alarms.cancel(downgradeIntent);
+    }
+
+    private void updateScreenState(Context ctx) {
+        PowerManager pm = ctx.getSystemService(PowerManager.class);
+        if (pm == null) return;
+        boolean off = !pm.isInteractive();
+        if (screenOff == off) return;
+        screenOff = off;
+        screenOffSince = off ? SystemClock.elapsedRealtime() : 0L;
+        if (host.isOafConnected() && host.isDataCtrlReady()) host.sendRemoteConfigStatusUpdate();
+        if (off) {
+            if (isSharingActive()) scheduleScreenOffDowngrade();
+        } else {
+            cancelScreenOffDowngrade();
+            if (p2pPausedForScreenOff) {
+                p2pPausedForScreenOff = false;
+                bridgeRetryAfter = 0L;
+                if (isSharingActive() && isWifiEnabled()) {
+                    Log.i(TAG, "Screen on; restoring high-speed Wi-Fi P2P channel");
+                    startHighSpeedP2pFlow();
+                }
+            }
+        }
+    }
+
+    void onCastIdle() {
+        worker.post(() -> {
+            if (readCastState() != 0) return;
+            if (!host.isShareNetEnabled()) releaseHighSpeedP2pIfOwned();
+            else if (screenOff && isSharingActive() && !p2pPausedForScreenOff) scheduleScreenOffDowngrade();
+        });
+    }
+
     private void downgradeP2pForScreenOff() {
-        if (!screenOff || !isSharingActive()) return;
+        Context ctx = host.getAppContext();
+        if (ctx == null) return;
+        updateScreenState(ctx);
+        if (!screenOff || p2pPausedForScreenOff || !isSharingActive()
+                || SystemClock.elapsedRealtime() - screenOffSince < SCREEN_OFF_P2P_DOWNGRADE_MS) return;
         int castState = readCastState();
         if (castState != 0) {
             Log.i(TAG, "Keeping P2P active during screen-off because cast/relay is active (state="
                     + castState + ")");
             return;
         }
-        if (!p2pChannelRequested && activeP2pGw == null && !p2pRequestedByVcomm) return;
+        requestGeneration++;
 
         p2pPausedForScreenOff = true;
         worker.removeCallbacks(p2pMonitorTask);
@@ -332,6 +399,25 @@ final class P2pChannelCoordinator {
 
     private void ensureNetworkEventListeners(Context ctx) {
         if (!networkListenersRegistered.compareAndSet(false, true)) return;
+        alarms = ctx.getSystemService(AlarmManager.class);
+        Intent alarm = new Intent(ACTION_DOWNGRADE).setPackage(ctx.getPackageName())
+                .addFlags(Intent.FLAG_RECEIVER_FOREGROUND | Intent.FLAG_RECEIVER_REGISTERED_ONLY);
+        downgradeIntent = PendingIntent.getBroadcast(ctx, 0, alarm, PendingIntent.FLAG_IMMUTABLE);
+        ctx.registerReceiver(new BroadcastReceiver() {
+            @Override public void onReceive(Context context, Intent intent) {
+                downgradeP2pForScreenOff();
+            }
+        }, new IntentFilter(ACTION_DOWNGRADE), null, worker, Context.RECEIVER_NOT_EXPORTED);
+        // SCREEN_OFF can be deferred for a background process. Display changes
+        // let the active session start the same elapsed-time deadline sooner.
+        DisplayManager displays = ctx.getSystemService(DisplayManager.class);
+        if (displays != null) displays.registerDisplayListener(new DisplayManager.DisplayListener() {
+            @Override public void onDisplayAdded(int id) {}
+            @Override public void onDisplayRemoved(int id) {}
+            @Override public void onDisplayChanged(int id) {
+                if (id == Display.DEFAULT_DISPLAY) updateScreenState(ctx);
+            }
+        }, worker);
         try {
             IntentFilter filter = new IntentFilter();
             filter.addAction(WifiManager.WIFI_STATE_CHANGED_ACTION);
@@ -343,27 +429,8 @@ final class P2pChannelCoordinator {
                 @Override public void onReceive(Context c, Intent intent) {
                     if (intent == null) return;
                     String action = intent.getAction();
-                    if (Intent.ACTION_SCREEN_OFF.equals(action)) {
-                        worker.post(() -> {
-                            screenOff = true;
-                            worker.removeCallbacks(screenOffDowngradeTask);
-                            if (isSharingActive()) {
-                                worker.postDelayed(screenOffDowngradeTask, SCREEN_OFF_P2P_DOWNGRADE_MS);
-                            }
-                        });
-                    } else if (Intent.ACTION_SCREEN_ON.equals(action)) {
-                        worker.post(() -> {
-                            screenOff = false;
-                            worker.removeCallbacks(screenOffDowngradeTask);
-                            if (p2pPausedForScreenOff) {
-                                p2pPausedForScreenOff = false;
-                                bridgeRetryAfter = 0L;
-                                if (isSharingActive() && isWifiEnabled()) {
-                                    Log.i(TAG, "Screen on; restoring high-speed Wi-Fi P2P channel");
-                                    startHighSpeedP2pFlow();
-                                }
-                            }
-                        });
+                    if (Intent.ACTION_SCREEN_OFF.equals(action) || Intent.ACTION_SCREEN_ON.equals(action)) {
+                        worker.post(() -> updateScreenState(c));
                     } else if (WifiManager.WIFI_STATE_CHANGED_ACTION.equals(action)) {
                         int state = intent.getIntExtra(WifiManager.EXTRA_WIFI_STATE, WifiManager.WIFI_STATE_UNKNOWN);
                         if (state == WifiManager.WIFI_STATE_ENABLED) {
@@ -537,6 +604,9 @@ final class P2pChannelCoordinator {
 
     @SuppressWarnings({"unchecked", "rawtypes"})
     private void requestHighSpeedP2p() {
+        long generation = ++requestGeneration;
+        String peer = host.getPeerBtAddress();
+        if (peer == null) return;
         ClassLoader cl = host.getAppClassLoader();
         if (cl == null) return;
         try {
@@ -545,9 +615,10 @@ final class P2pChannelCoordinator {
             Object connSvc = connSvcCls.getMethod("create").invoke(null);
             CompletableFuture<?> fut = (CompletableFuture<?>) connSvcCls.getMethod("getAvailableDevices").invoke(connSvc);
             fut.thenAccept(obj -> worker.post(() -> {
-                if (!host.isShareNetEnabled() || p2pPausedForScreenOff || !(obj instanceof List)) return;
+                if (generation != requestGeneration || !peer.equalsIgnoreCase(host.getPeerBtAddress())
+                        || !isSharingActive() || p2pPausedForScreenOff || !(obj instanceof List)) return;
                 try {
-                    Object phone = findConnectedPhoneDevice((List<?>) obj, cl);
+                    Object phone = ScreenMirrorBridge.selectConnectedPhone((List<?>) obj, cl);
                     if (phone == null) {
                         Log.w(TAG, "requestHighSpeedP2p: no connected PHONE DisplayDevice");
                         return;
@@ -575,7 +646,7 @@ final class P2pChannelCoordinator {
                     Class<?> devCls = Class.forName(
                             "com.oplus.pantaconnect.sdk.connectionservice.connection.DisplayDevice", false, cl);
                     wrapperCls.getMethod("d", devCls, optsCls).invoke(wrapper, phone, opts);
-                    p2pRequestedByVcomm = true;
+                    ownedPhone = phone;
                     Log.i(TAG, "Requested high-speed Wi-Fi P2P connection via PantaConnect SDK");
                 } catch (Throwable error) {
                     Log.w(TAG, "requestHighSpeedP2p failed", error);
@@ -588,8 +659,7 @@ final class P2pChannelCoordinator {
 
     @SuppressWarnings({"unchecked", "rawtypes"})
     void releaseHighSpeedP2pIfOwned() {
-        if (!p2pRequestedByVcomm) return;
-        p2pRequestedByVcomm = false;
+        if (ownedPhone == null || (host.isShareNetEnabled() && !p2pPausedForScreenOff)) return;
         ClassLoader cl = host.getAppClassLoader();
         if (cl == null) return;
         try {
@@ -598,30 +668,18 @@ final class P2pChannelCoordinator {
                 Log.i(TAG, "Keeping P2P alive because screen mirror/relay is active (state=" + castState + ")");
                 return;
             }
-            Class<?> connSvcCls = Class.forName(
-                    "com.oplus.pantaconnect.sdk.connectionservice.connection.ConnectionService", false, cl);
-            Object connSvc = connSvcCls.getMethod("create").invoke(null);
-            CompletableFuture<?> fut = (CompletableFuture<?>) connSvcCls.getMethod("getAvailableDevices").invoke(connSvc);
-            fut.thenAccept(obj -> worker.post(() -> {
-                if (!(obj instanceof List)) return;
-                try {
-                    Object phone = findConnectedPhoneDevice((List<?>) obj, cl);
-                    if (phone == null) return;
-                    Class<?> connTypeCls = Class.forName("com.oplus.pantaconnect.sdk.connection.ConnectionType", false, cl);
-                    Object p2pEnum = Enum.valueOf((Class<Enum>) connTypeCls, "P2P");
-                    Class<?> optsCls = Class.forName(
-                            "com.oplus.pantaconnect.sdk.connectionservice.connection.GlobalDeviceConnectOptions", false, cl);
-                    Object opts = optsCls.getConstructor(connTypeCls).newInstance(p2pEnum);
-                    Class<?> wrapperCls = Class.forName("com.oplus.sdp.ta.i", false, cl);
-                    Object wrapper = HookLookup.findSingletonGetter(wrapperCls, "g").invoke(null);
-                    Class<?> devCls = Class.forName(
-                            "com.oplus.pantaconnect.sdk.connectionservice.connection.DisplayDevice", false, cl);
-                    wrapperCls.getMethod("e", devCls, optsCls).invoke(wrapper, phone, opts);
-                    Log.i(TAG, "Released VirtualComm-owned Wi-Fi P2P connection");
-                } catch (Throwable error) {
-                    Log.w(TAG, "releaseHighSpeedP2pIfOwned failed", error);
-                }
-            }));
+            Class<?> connTypeCls = Class.forName("com.oplus.pantaconnect.sdk.connection.ConnectionType", false, cl);
+            Object p2pEnum = Enum.valueOf((Class<Enum>) connTypeCls, "P2P");
+            Class<?> optsCls = Class.forName(
+                    "com.oplus.pantaconnect.sdk.connectionservice.connection.GlobalDeviceConnectOptions", false, cl);
+            Object opts = optsCls.getConstructor(connTypeCls).newInstance(p2pEnum);
+            Class<?> wrapperCls = Class.forName("com.oplus.sdp.ta.i", false, cl);
+            Object wrapper = HookLookup.findSingletonGetter(wrapperCls, "g").invoke(null);
+            Class<?> devCls = Class.forName(
+                    "com.oplus.pantaconnect.sdk.connectionservice.connection.DisplayDevice", false, cl);
+            wrapperCls.getMethod("e", devCls, optsCls).invoke(wrapper, ownedPhone, opts);
+            ownedPhone = null;
+            Log.i(TAG, "Released VirtualComm-owned Wi-Fi P2P connection");
         } catch (Throwable error) {
             Log.w(TAG, "Could not release high-speed P2P", error);
         }
@@ -641,26 +699,6 @@ final class P2pChannelCoordinator {
     private String readPublishedP2pGoMac() {
         String mac = CompatSupport.getGlobalSetting(host.getAppContext(), CompatPrefs.KEY_P2P_GO_MAC);
         return CompatSupport.isValidMac(mac) ? mac : null;
-    }
-
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private static Object findConnectedPhoneDevice(List<?> devices, ClassLoader cl) {
-        try {
-            Class<?> devTypeCls = Class.forName("com.oplus.pantaconnect.sdk.DeviceType", false, cl);
-            Object phoneEnum = Enum.valueOf((Class<Enum>) devTypeCls, "PHONE");
-            Class<?> devStateCls = Class.forName(
-                    "com.oplus.pantaconnect.sdk.connectionservice.connection.DeviceState", false, cl);
-            Object connEnum = Enum.valueOf((Class<Enum>) devStateCls, "CONNECTED");
-            for (Object d : devices) {
-                if (d == null) continue;
-                Object type = d.getClass().getMethod("getDeviceType").invoke(d);
-                Object state = d.getClass().getMethod("getDeviceState").invoke(d);
-                if (phoneEnum.equals(type) && connEnum.equals(state)) {
-                    return d;
-                }
-            }
-        } catch (Throwable ignored) {}
-        return null;
     }
 
     static String getLocalP2pMac() {

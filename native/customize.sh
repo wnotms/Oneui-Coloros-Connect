@@ -37,6 +37,11 @@ install_user0_apk() {
         ui_print "! $pkg requires the verified v$version APK; it is missing or differs from the installed copy"
         return 1
     fi
+    actual=$(sha256sum "$file") || return 1
+    if [ "${actual%% *}" != "$digest" ]; then
+        ui_print "! $pkg v$version payload checksum mismatch"
+        return 1
+    fi
     # PackageManager enforces signer continuity and rejects unsupported downgrades.
     size=$(stat -c %s "$file") || return 1
     if ! result=$(pm install --user 0 -r -S "$size" < "$file" 2>&1); then
@@ -60,13 +65,26 @@ optional_account_failure() {
     ui_print "! Optional OPPO account login unavailable"
 }
 
+# Cross-device file service is optional when not bundled or not installed.
+optional_dfs_failure() {
+    if pm path --user 0 com.oplus.dfs 2>/dev/null | grep -q '^package:'; then
+        abort "Installed OPPO cross-device file service does not match the supported APK"
+    fi
+    ui_print "! Optional OPPO cross-device file service (com.oplus.dfs) unavailable"
+}
+
 @INSTALL_PACKAGES@
 rm -rf "$MODPATH/apk"
 
 if [ "$(getprop sys.boot_completed)" = "1" ] && command -v dumpsys >/dev/null 2>&1; then
-    for pkg in local.tabs9.opluscompat com.heytap.accessory com.oplus.padconnect com.oplus.linker com.oplus.ndsf com.oplus.account; do
+    for pkg in local.tabs9.opluscompat com.heytap.accessory com.oplus.padconnect com.oplus.linker com.oplus.ndsf com.oplus.account com.oplus.dfs; do
         dumpsys deviceidle whitelist "+$pkg" >/dev/null 2>&1 || true
     done
+fi
+
+if [ "$(getprop sys.boot_completed)" = "1" ] && command -v appops >/dev/null 2>&1 \
+        && pm path --user 0 com.oplus.dfs 2>/dev/null | grep -q '^package:'; then
+    appops set --user 0 com.oplus.dfs MANAGE_EXTERNAL_STORAGE allow >/dev/null 2>&1 || true
 fi
 
 ui_print "- Done. Enable 'Tab S9 OPPO Compat' in LSPosed Manager if first install, then reboot."

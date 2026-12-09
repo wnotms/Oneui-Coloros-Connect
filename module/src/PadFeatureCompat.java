@@ -8,13 +8,17 @@ import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.service.quicksettings.TileService;
 import android.util.Log;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Adapts PadConnect's file receive/drag completion, received-file viewer intent,
@@ -32,8 +36,202 @@ final class PadFeatureCompat {
         adaptFileManagerRedirectAndTileLaunch(module);
         adaptQuickSettingsTile(module, loader);
         adaptAppRelayP2pStart(module, loader);
+        adaptPeerAppRelaySync(module, loader);
         adaptCastHighResolution(module, loader);
-        Log.i(TAG, "Installed PadConnect file-receive, My Files, Quick Settings Tile, App Relay P2P, and 1080p cast adapters");
+        Log.i(TAG, "Installed PadConnect file-receive, My Files, Quick Settings Tile, App Relay P2P/sync, and 1080p cast adapters");
+    }
+
+    /**
+     * Synchronizes the App Relay switch bidirectionally between the paired phone and tablet:
+     * 1. Phone -> Tablet: handles PhoneSetAppRelayStatus, Notice_AppRelay, switchStatus, and
+     *    connectedUniteMessage across MessageUtils, DbsSubscriberManager, and DbsStaticReceiver,
+     *    updating BOTH PadConnect's own smart_connection_app_transfer setting (ConnectPadUtil.l),
+     *    CompatPrefs.KEY_PEER_APP_RELAY (for com.oplus.linker), and any live SetAppRelayFragment UI.
+     * 2. Tablet -> Phone: when the user toggles the switch inside SetAppRelayFragment, syncs
+     *    CompatPrefs.KEY_PEER_APP_RELAY and publishes Notice_AppRelay + PadSetAppRelayStatus via
+     *    PadConnect DataBus in addition to stock switchStatus.
+     */
+    private void adaptPeerAppRelaySync(LinkerCompat module, ClassLoader loader) {
+        Handler mainHandler = new Handler(Looper.getMainLooper());
+        AtomicReference<WeakReference<Object>> activeRelayFragment = new AtomicReference<>();
+
+        Method setStockAppRelay = null;
+        try {
+            Class<?> connectPadUtil = Class.forName("com.oplus.sdp.sb.b", false, loader);
+            setStockAppRelay = connectPadUtil.getDeclaredMethod("l", Context.class, boolean.class);
+        } catch (ReflectiveOperationException error) {
+            Log.w(TAG, "Could not resolve ConnectPadUtil.l(Context, boolean)", error);
+        }
+        final Method stockSetter = setStockAppRelay;
+
+        final java.util.function.BiConsumer<Context, Boolean> applyPeerState = (ctx, enabled) -> {
+            if (ctx == null || enabled == null) return;
+            Context app = ctx.getApplicationContext();
+            if (app == null) app = ctx;
+            CompatPrefs.setPeerAppRelayEnabled(app, enabled);
+            if (stockSetter != null) {
+                try {
+                    stockSetter.invoke(null, app, enabled);
+                } catch (Throwable error) {
+                    Log.w(TAG, "Could not update smart_connection_app_transfer", error);
+                }
+            }
+            final Context finalApp = app;
+            mainHandler.post(() -> {
+                WeakReference<Object> ref = activeRelayFragment.get();
+                Object frag = ref != null ? ref.get() : null;
+                if (frag != null) {
+                    try {
+                        Object pref = frag.getClass().getField("Y").get(frag);
+                        if (pref != null) {
+                            pref.getClass().getMethod("U", boolean.class).invoke(pref, enabled);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                try {
+                    Class<?> lbm = Class.forName("com.oplus.sdp.g1.a", false, loader);
+                    Object inst = HookLookup.findMethod(lbm, "a", lbm, Context.class).invoke(null, finalApp);
+                    Method send = HookLookup.findMethod(lbm, "c", boolean.class, Intent.class);
+                    if (inst != null) {
+                        send.invoke(inst, new Intent("bd_refresh_connected_tips"));
+                        send.invoke(inst, new Intent("bd_update_device_card"));
+                    }
+                } catch (Throwable ignored) {}
+            });
+        };
+
+        // Track live SetAppRelayFragment (com.oplus.sdp.mb.x) and sync user toggles back to phone.
+        try {
+            Class<?> relayFragCls = Class.forName("com.oplus.sdp.mb.x", false, loader);
+            module.hook(relayFragCls.getDeclaredMethod("onResume")).intercept(chain -> {
+                activeRelayFragment.set(new WeakReference<>(chain.getThisObject()));
+                return chain.proceed();
+            });
+            Class<?> superFrag = relayFragCls.getSuperclass();
+            while (superFrag != null) {
+                try {
+                    Method onPause = superFrag.getDeclaredMethod("onPause");
+                    module.hook(onPause).intercept(chain -> {
+                        if (relayFragCls.isInstance(chain.getThisObject())) {
+                            WeakReference<Object> cur = activeRelayFragment.get();
+                            if (cur != null && cur.get() == chain.getThisObject()) {
+                                activeRelayFragment.compareAndSet(cur, null);
+                            }
+                        }
+                        return chain.proceed();
+                    });
+                    break;
+                } catch (NoSuchMethodException ignored) {
+                    superFrag = superFrag.getSuperclass();
+                }
+            }
+            Class<?> prefCls = Class.forName("androidx.preference.Preference", false, loader);
+            Method onPrefChange = relayFragCls.getDeclaredMethod("c", prefCls, Object.class);
+            module.hook(onPrefChange).intercept(chain -> {
+                Object res = chain.proceed();
+                Object pref = chain.getArg(0);
+                Object newVal = chain.getArg(1);
+                if (pref != null && newVal instanceof Boolean) {
+                    try {
+                        Object key = prefCls.getField("N").get(pref);
+                        if ("app_relay".equals(key)) {
+                            boolean enabled = (Boolean) newVal;
+                            Context ctx = CompatSupport.currentApplication();
+                            if (ctx != null) {
+                                CompatPrefs.setPeerAppRelayEnabled(ctx, enabled);
+                            }
+                            Class<?> pubCls = Class.forName("com.oplus.sdp.ra.p", false, loader);
+                            Object pub = HookLookup.findSingletonGetter(pubCls, "e").invoke(null);
+                            if (pub != null) {
+                                Method pubNotice = pubCls.getMethod("s", String.class, String.class);
+                                String flag = enabled ? "1" : "0";
+                                pubNotice.invoke(pub, "Notice_AppRelay", flag);
+                                pubNotice.invoke(pub, "PadSetAppRelayStatus", flag);
+                                Log.i(TAG, "Published tablet App Relay toggle=" + enabled + " to phone");
+                            }
+                        }
+                    } catch (Throwable error) {
+                        Log.w(TAG, "Could not publish tablet App Relay toggle to phone", error);
+                    }
+                }
+                return res;
+            });
+        } catch (ReflectiveOperationException error) {
+            Log.w(TAG, "Could not hook SetAppRelayFragment for live UI & reverse sync", error);
+        }
+
+        try {
+            Class<?> msgUtils = Class.forName("com.oplus.sdp.ra.b0", false, loader);
+            Method handleFeature = HookLookup.findDeclaredMethod(msgUtils, "d", void.class, Map.class);
+            module.hook(handleFeature).intercept(chain -> {
+                Object result = chain.proceed();
+                Object arg = chain.getArg(0);
+                if (arg instanceof Map) {
+                    Boolean enabled = CompatPrefs.parseSwitchFlag(((Map<?, ?>) arg).get("Notice_AppRelay"));
+                    if (enabled != null) {
+                        Context ctx = CompatSupport.currentApplication();
+                        if (ctx != null) {
+                            applyPeerState.accept(ctx, enabled);
+                            Log.i(TAG, "Synced peer Notice_AppRelay=" + enabled + " from PadConnect switchStatus");
+                        }
+                    }
+                }
+                return result;
+            });
+        } catch (ReflectiveOperationException error) {
+            Log.w(TAG, "Could not hook MessageUtils.d for peer Notice_AppRelay sync", error);
+        }
+
+        try {
+            Class<?> subMgr = Class.forName("com.oplus.sdp.ra.r", false, loader);
+            Class<?> gsonCls = Class.forName("com.google.gson.g", false, loader);
+            Class<?> msgCls = Class.forName("com.oplus.padconnect.linkmanager.bean.DataBusMessage", false, loader);
+            Field keyField = msgCls.getField("key");
+            Field valField = msgCls.getField("value");
+            Method dispatch = HookLookup.findDeclaredMethod(subMgr, "a", void.class, gsonCls, msgCls);
+            module.hook(dispatch).intercept(chain -> {
+                Object msg = chain.getArg(1);
+                if (msg != null) {
+                    try {
+                        Object key = keyField.get(msg);
+                        if ("Notice_AppRelay".equals(key) || "PhoneSetAppRelayStatus".equals(key)) {
+                            Boolean enabled = CompatPrefs.parseSwitchFlag(valField.get(msg));
+                            Context ctx = CompatSupport.currentApplication();
+                            if (enabled != null && ctx != null) {
+                                applyPeerState.accept(ctx, enabled);
+                                Log.i(TAG, "Synced peer " + key + "=" + enabled + " from DbsSubscriberManager");
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                return chain.proceed();
+            });
+        } catch (ReflectiveOperationException error) {
+            Log.w(TAG, "Could not hook DbsSubscriberManager.a for peer Notice_AppRelay sync", error);
+        }
+
+        try {
+            Class<?> staticRecv = Class.forName("com.oplus.padconnect.linkmanager.DbsStaticReceiver", false, loader);
+            module.hook(staticRecv.getDeclaredMethod("onReceive", Context.class, Intent.class))
+                    .intercept(chain -> {
+                        Context ctx = (Context) chain.getArg(0);
+                        Intent intent = (Intent) chain.getArg(1);
+                        if (ctx != null && intent != null
+                                && "com.oplus.onet.DBS_STATIC_SUBSCRIBER".equals(intent.getAction())
+                                && "state_msg_received".equals(intent.getStringExtra("key_broadcast_event"))) {
+                            Bundle bundle = intent.getBundleExtra("key_broadcast_bundle");
+                            String payload = bundle != null ? bundle.getString("key_msg_payload") : null;
+                            Boolean enabled = CompatPrefs.extractPeerAppRelayFromPayload(payload);
+                            if (enabled != null) {
+                                applyPeerState.accept(ctx, enabled);
+                                Log.i(TAG, "Synced peer App Relay=" + enabled + " from DbsStaticReceiver");
+                            }
+                        }
+                        return chain.proceed();
+                    });
+        } catch (ReflectiveOperationException error) {
+            Log.w(TAG, "Could not hook DbsStaticReceiver.onReceive for peer Notice_AppRelay sync", error);
+        }
     }
 
     /**

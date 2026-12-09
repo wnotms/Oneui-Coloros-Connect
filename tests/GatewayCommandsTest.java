@@ -2,6 +2,9 @@ package local.tabs9.opluscompat;
 
 public final class GatewayCommandsTest {
     public static void main(String[] args) {
+        if (!GatewayCommandsTest.class.desiredAssertionStatus()) {
+            throw new IllegalStateException("Run GatewayCommandsTest with java -ea");
+        }
         GatewayCommands<String> commands = new GatewayCommands<>();
         String a = "phone-A";
         String b = "phone-B";

@@ -1,5 +1,7 @@
 package local.tabs9.opluscompat;
 
+import android.net.wifi.WifiAvailableChannel;
+import android.net.wifi.WifiManager;
 import android.net.wifi.p2p.WifiP2pDevice;
 import android.net.wifi.p2p.WifiP2pGroup;
 import android.net.wifi.p2p.WifiP2pManager;
@@ -22,6 +24,11 @@ final class P2pGroupSetup {
     private final AtomicLong lastCreateGroupSuccessAt = new AtomicLong();
 
     void install(LinkerCompat module, ClassLoader loader) throws ReflectiveOperationException {
+        try {
+            installChannelQuery(module, loader);
+        } catch (ReflectiveOperationException error) {
+            Log.w(TAG, "Unable to install Wi-Fi Direct channel query", error);
+        }
         Class<?> adapter = Class.forName("hn.w", false, loader);
         Class<?> channelType = Class.forName("hn.l$c", false, loader);
         Class<?> wrappedChannel = Class.forName("hn.w$a", false, loader);
@@ -155,6 +162,27 @@ final class P2pGroupSetup {
         } catch (ReflectiveOperationException | RuntimeException error) {
             Log.w(TAG, "Could not install stale P2P disconnect guard", error);
         }
+    }
+
+    private static void installChannelQuery(LinkerCompat module, ClassLoader loader)
+            throws ReflectiveOperationException {
+        Class<?> wrapper = Class.forName("com.oplus.pantaconnect.net.wifi.e", false, loader);
+        Field wifiField = HookLookup.findField(wrapper, "c", WifiManager.class, false);
+        // PantaConnect's GO negotiator passes donor band 1 and compares the result
+        // directly with the peer frequency in MHz. An empty list selects automatic negotiation.
+        module.hook(wrapper.getDeclaredMethod("o", int.class)).intercept(chain -> {
+            if (!Integer.valueOf(1).equals(chain.getArg(0))) return chain.proceed();
+            WifiManager wifi = (WifiManager) wifiField.get(chain.getThisObject());
+            if (wifi == null) return new int[0];
+            try {
+                // WifiScanner.WIFI_BAND_5_GHZ_WITH_DFS (WifiScanner is hidden in API 35).
+                return wifi.getUsableChannels(6, WifiAvailableChannel.OP_MODE_WIFI_DIRECT_GO)
+                        .stream().mapToInt(WifiAvailableChannel::getFrequencyMhz).toArray();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Wi-Fi Direct channel query unavailable; using automatic group frequency", e);
+                return new int[0];
+            }
+        });
     }
 
     private static void publishP2pGroupMac(WifiP2pGroup group) {

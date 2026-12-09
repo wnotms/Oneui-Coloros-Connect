@@ -58,7 +58,45 @@ final class AppRelayBridge {
         adaptRelayAbilityAndTablet(module, loader);
         adaptAbilityAppIdLookup(module, loader);
         adaptLauncherUriPermission(module);
+        adaptPeerAppRelayReceiver(module, loader);
         Log.i(TAG, "Installed the App Relay notification bridge in com.oplus.linker");
+    }
+
+    /**
+     * Captures Notice_AppRelay updates delivered directly to com.oplus.linker via
+     * DataBusSubscriberBroadcastReceiver (e.g. Oplus_MacConnect / Oplus_LinkerConnect)
+     * and immediately dismisses any active App Relay notification when disabled on the phone.
+     */
+    private void adaptPeerAppRelayReceiver(LinkerCompat module, ClassLoader loader) {
+        try {
+            Class<?> receiver = Class.forName(
+                    "com.oplus.linker.synergy.bus.databus.DataBusSubscriberBroadcastReceiver", false, loader);
+            module.hook(receiver.getDeclaredMethod("onReceive", Context.class, Intent.class))
+                    .intercept(chain -> {
+                        Context ctx = (Context) chain.getArg(0);
+                        Intent intent = (Intent) chain.getArg(1);
+                        if (ctx != null && intent != null
+                                && "com.oplus.onet.DBS_STATIC_SUBSCRIBER".equals(intent.getAction())
+                                && "state_msg_received".equals(intent.getStringExtra("key_broadcast_event"))) {
+                            Bundle bundle = intent.getBundleExtra("key_broadcast_bundle");
+                            String payload = bundle != null ? bundle.getString("key_msg_payload") : null;
+                            Boolean enabled = CompatPrefs.extractPeerAppRelayFromPayload(payload);
+                            if (enabled != null) {
+                                CompatPrefs.setPeerAppRelayEnabled(ctx, enabled);
+                                if (!enabled) {
+                                    NotificationManager nm = (NotificationManager) ctx
+                                            .getSystemService(Context.NOTIFICATION_SERVICE);
+                                    if (nm != null) nm.cancel(NOTIFY_ID);
+                                }
+                                Log.i(TAG, "Synced peer Notice_AppRelay=" + enabled
+                                        + " in com.oplus.linker");
+                            }
+                        }
+                        return chain.proceed();
+                    });
+        } catch (ReflectiveOperationException error) {
+            Log.w(TAG, "Could not hook DataBusSubscriberBroadcastReceiver for peer Notice_AppRelay", error);
+        }
     }
 
     /**
@@ -210,6 +248,11 @@ final class AppRelayBridge {
                 Log.d(TAG, "App Relay notification disabled by compat setting");
                 return;
             }
+            if (!CompatPrefs.isPeerAppRelayEnabled(context)) {
+                nm.cancel(NOTIFY_ID);
+                Log.i(TAG, "Suppressed App Relay notification: phone App Relay switch is OFF");
+                return;
+            }
             if (TextUtils.isEmpty(argJson)) {
                 nm.cancel(NOTIFY_ID);
                 return;
@@ -273,20 +316,24 @@ final class AppRelayBridge {
         if (!prefObserverRegistered.compareAndSet(false, true)) return;
         Context app = context.getApplicationContext();
         try {
-            Uri uri = Uri.parse("content://com.oplus.appplatform.settings/global/"
+            ContentObserver observer = new ContentObserver(mainHandler) {
+                @Override
+                public void onChange(boolean selfChange) {
+                    if (!CompatPrefs.isAppRelayNotificationEnabled(app)
+                            || !CompatPrefs.isPeerAppRelayEnabled(app)) {
+                        NotificationManager nm = (NotificationManager) app
+                                .getSystemService(Context.NOTIFICATION_SERVICE);
+                        if (nm != null) nm.cancel(NOTIFY_ID);
+                        Log.i(TAG, "Cancelled active App Relay notification after local or phone toggle OFF");
+                    }
+                }
+            };
+            Uri localUri = Uri.parse("content://com.oplus.appplatform.settings/global/"
                     + CompatPrefs.KEY_NOTIFY_APP_RELAY);
-            app.getContentResolver().registerContentObserver(uri, false,
-                    new ContentObserver(mainHandler) {
-                        @Override
-                        public void onChange(boolean selfChange) {
-                            if (!CompatPrefs.isAppRelayNotificationEnabled(app)) {
-                                NotificationManager nm = (NotificationManager) app
-                                        .getSystemService(Context.NOTIFICATION_SERVICE);
-                                if (nm != null) nm.cancel(NOTIFY_ID);
-                                Log.i(TAG, "Cancelled active App Relay notification after toggle OFF");
-                            }
-                        }
-                    });
+            Uri peerUri = Uri.parse("content://com.oplus.appplatform.settings/global/"
+                    + CompatPrefs.KEY_PEER_APP_RELAY);
+            app.getContentResolver().registerContentObserver(localUri, false, observer);
+            app.getContentResolver().registerContentObserver(peerUri, false, observer);
         } catch (Throwable error) {
             Log.w(TAG, "Could not register App Relay notification observer", error);
         }

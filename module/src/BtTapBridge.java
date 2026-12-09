@@ -75,12 +75,14 @@ final class BtTapBridge {
         long rxBytes = 0;
         long otherFrames = 0;
         while (keepRunning.getAsBoolean()) {
-            int b0 = din.read();
-            if (b0 < 0) throw new IOException("EOF");
-            if ((byte) b0 != MAGIC_0) continue;
-            int b1 = din.read();
-            if (b1 < 0) throw new IOException("EOF");
-            if ((byte) b1 != MAGIC_1) continue;
+            // Two-byte magic sync ('t', ':') that preserves overlapping 't','t',':' sequences.
+            boolean seenMagic0 = false;
+            while (true) {
+                int b = din.read();
+                if (b < 0) throw new IOException("EOF");
+                if (seenMagic0 && (byte) b == MAGIC_1) break;
+                seenMagic0 = ((byte) b == MAGIC_0);
+            }
 
             int len = din.readUnsignedShort();
             if (len <= 0 || len > frame.length) {

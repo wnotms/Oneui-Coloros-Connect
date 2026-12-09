@@ -6,5 +6,6 @@
     <string name="description">为 Tab S9 上的 OPPO 互联进程加载 ColorOS Java 接口。</string>
     <string-array name="coloros_signer">
         <item>FC98DAE63AD39626C8C67FBE83F2F06F74932A9CD146B92CECFC6A047A904386</item>
+        <item>B0A9BBFC05EEE5E7D0A2C97C030586E15BB3301152078F54473BB82DF6D8C818</item>
     </string-array>
 </resources>

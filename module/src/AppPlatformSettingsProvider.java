@@ -31,7 +31,8 @@ public final class AppPlatformSettingsProvider extends ContentProvider {
             "com.oplus.padconnect",
             "com.oplus.linker",
             "com.heytap.accessory",
-            "com.oplus.ndsf"));
+            "com.oplus.ndsf",
+            "com.oplus.dfs"));
 
     // Verified against the four APKs in the matching ColorOS tablet firmware.
     private static final byte[] PLATFORM_CERT = CompatSupport.decodeHex(
@@ -54,7 +55,8 @@ public final class AppPlatformSettingsProvider extends ContentProvider {
             if (pkgs != null) {
                 for (String pkg : pkgs) {
                     if (ALLOWED_PACKAGES.contains(pkg) && pm.hasSigningCertificate(pkg,
-                            "com.oplus.ndsf".equals(pkg) ? DSF_CERT : PLATFORM_CERT,
+                            ("com.oplus.ndsf".equals(pkg) || "com.oplus.dfs".equals(pkg))
+                                    ? DSF_CERT : PLATFORM_CERT,
                             PackageManager.CERT_INPUT_SHA256)) return pkg;
                 }
             }
@@ -87,9 +89,12 @@ public final class AppPlatformSettingsProvider extends ContentProvider {
         if (method.startsWith("PUT_")) {
             String table = normalizeTable(method.substring(4));
             if (caller != null && arg.startsWith("tabs9_")) {
-                boolean accessoryState = CompatPrefs.KEY_P2P_GO_MAC.equals(arg)
-                        || arg.startsWith(CompatPrefs.KEY_BT_MAC_PREFIX);
-                if (!"global".equals(table) || !accessoryState || !"com.heytap.accessory".equals(caller)) {
+                boolean accessoryState = "com.heytap.accessory".equals(caller)
+                        && (CompatPrefs.KEY_P2P_GO_MAC.equals(arg)
+                        || arg.startsWith(CompatPrefs.KEY_BT_MAC_PREFIX));
+                boolean peerRelayState = CompatPrefs.KEY_PEER_APP_RELAY.equals(arg)
+                        && ("com.oplus.padconnect".equals(caller) || "com.oplus.linker".equals(caller));
+                if (!"global".equals(table) || (!accessoryState && !peerRelayState)) {
                     throw new SecurityException("Caller cannot change this module setting");
                 }
             }

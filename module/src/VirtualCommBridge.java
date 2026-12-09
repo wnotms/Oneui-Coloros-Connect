@@ -298,6 +298,7 @@ final class VirtualCommBridge implements PadConnectVcommSync.Host, P2pChannelCoo
         uiSync.publishTileState();
         uiSync.syncUseNetStatus(enabled);
         worker.post(() -> {
+            if (shareNetEnabled != enabled) return;
             p2pCoord.resetRetryBackoff();
             if (!oafConnected) {
                 if (enabled) triggerConnectSoon(100L);
@@ -332,6 +333,10 @@ final class VirtualCommBridge implements PadConnectVcommSync.Host, P2pChannelCoo
     }
 
     // ==================== VirtualDataEthService Lifecycle ====================
+
+    void onCastIdle() {
+        p2pCoord.onCastIdle();
+    }
 
     private void scheduleDataStart(long delayMs, boolean fromForegroundUi) {
         worker.postDelayed(() -> {
@@ -491,8 +496,10 @@ final class VirtualCommBridge implements PadConnectVcommSync.Host, P2pChannelCoo
             masterDataChannelAddr = null;
             masterDataChannelAddrV6 = null;
             masterDnses = Collections.emptyList();
+            masterCellularMtu = masterDataChannelMtu = 0;
             worker.removeCallbacks(verifyFallbackTask);
             p2pCoord.resetOnDisconnect();
+            CompatPrefs.setPeerAppRelayEnabled(appContext, true);
             stopDataService();
             uiSync.syncSimLoadState();
             uiSync.notifyDeviceCardUpdate();
@@ -545,7 +552,7 @@ final class VirtualCommBridge implements PadConnectVcommSync.Host, P2pChannelCoo
         } else if (frame.msgId == -997) {
             worker.removeCallbacks(verifyFallbackTask);
             applyPeerCapability(frame.payload);
-            byte[] cap = VirtualCommProtocol.encodeCapability(false, false, true, true, 0);
+            byte[] cap = VirtualCommProtocol.encodeCapability(false, false, true, p2pCoord.isScreenOn(), 0);
             sendDmtpFrame((byte) 1, (byte) 1, (byte) 3, frame.serial, (short) -996, cap);
             handshakeDone = true;
             Log.i(TAG, "Replied SYSTEM_MSG_HANDSHAKERESP (-996); VirtualComm handshake ready!");
@@ -559,7 +566,7 @@ final class VirtualCommBridge implements PadConnectVcommSync.Host, P2pChannelCoo
             uiSync.publishTileState();
         } else if (frame.msgId == -994) {
             applyPeerCapability(frame.payload);
-            byte[] cap = VirtualCommProtocol.encodeCapability(false, false, true, true, 0);
+            byte[] cap = VirtualCommProtocol.encodeCapability(false, false, true, p2pCoord.isScreenOn(), 0);
             sendDmtpFrame((byte) 1, (byte) 1, (byte) 3, frame.serial, (short) -993, cap);
             uiSync.syncSimLoadState();
             uiSync.publishTileState();
@@ -790,11 +797,16 @@ final class VirtualCommBridge implements PadConnectVcommSync.Host, P2pChannelCoo
     }
 
     private void applyMasterNetworkInfo(MiniProtobuf.MasterNetworkInfo info) {
+        boolean changed = masterCellularMtu != info.cellMtu || masterDataChannelMtu != info.dataChannelMtu
+                || !masterDnses.equals(info.dnses);
         masterDataChannelAddr = info.dataChannelAddr;
         masterDataChannelAddrV6 = info.dataChannelAddrV6;
         masterCellularMtu = info.cellMtu;
         masterDataChannelMtu = info.dataChannelMtu;
         masterDnses = info.dnses;
+        synchronized (ethBindLock) {
+            if (changed && ethBinding != null && shareNetEnabled) scheduleDataStart(0L, false);
+        }
         Log.i(TAG, "MasterSlaveNetworkInfoUpdate: slot=" + info.slotId + " cid=" + info.cid
                 + " proto=" + info.protoType + " cellMtu=" + info.cellMtu + " chlMtu=" + info.dataChannelMtu
                 + " dataChlAddr=" + info.dataChannelAddr + " dataChlAddrV6=" + info.dataChannelAddrV6
@@ -826,7 +838,7 @@ final class VirtualCommBridge implements PadConnectVcommSync.Host, P2pChannelCoo
     }
 
     private byte[] buildSlaveConfigStatus() {
-        return MiniProtobuf.encodeSlaveConfigStatus(p2pCoord.isWifiEnabled(), false, shareNetEnabled);
+        return MiniProtobuf.encodeSlaveConfigStatus(p2pCoord.isWifiEnabled(), false, shareNetEnabled, p2pCoord.isScreenOn());
     }
 
     private static String getLocalBtMac() {

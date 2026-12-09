@@ -7,9 +7,12 @@ import java.util.List;
 
 /**
  * Minimal, zero-dependency Protobuf wire encoder/decoder for ColorOS VirtualData
- * ("datashred") control-plane messages.
+ * ("datashred") control-plane messages. Uses single-pass structured decoders and
+ * strict protobuf semantics (last-one-wins scalar merge, valid field numbers 1..2^29-1).
  */
 final class MiniProtobuf {
+    private static final int MAX_FIELD_NUMBER = (1 << 29) - 1;
+
     private MiniProtobuf() {}
 
     static final class MasterNetworkInfo {
@@ -79,14 +82,10 @@ final class MiniProtobuf {
         ByteArrayOutputStream out = new ByteArrayOutputStream(64);
         if (ipv6Addrs != null) {
             for (String addr : ipv6Addrs) {
-                if (addr != null && !addr.isEmpty()) {
-                    writeStringField(out, 1, addr);
-                }
+                if (addr != null && !addr.isEmpty()) writeStringField(out, 1, addr);
             }
         }
-        if (p2pMac != null && p2pMac.length > 0) {
-            writeBytesField(out, 2, p2pMac);
-        }
+        if (p2pMac != null && p2pMac.length > 0) writeBytesField(out, 2, p2pMac);
         return out.toByteArray();
     }
 
@@ -97,7 +96,8 @@ final class MiniProtobuf {
         return out.toByteArray();
     }
 
-    static byte[] encodeSlaveConfigStatus(boolean wifiEnabled, boolean wifiConnected, boolean shareNetEnabled) {
+    static byte[] encodeSlaveConfigStatus(boolean wifiEnabled, boolean wifiConnected,
+                                          boolean shareNetEnabled, boolean screenOn) {
         ByteArrayOutputStream out = new ByteArrayOutputStream(24);
         writeVarintField(out, 1, 0);                        // airplaneEnabled = false
         writeVarintField(out, 2, wifiEnabled ? 1 : 0);      // wifiEnabled
@@ -105,38 +105,77 @@ final class MiniProtobuf {
         writeVarintField(out, 4, wifiConnected ? 1 : 0);    // wifiConnected
         writeVarintField(out, 5, 1);                        // dataEnabled = true
         writeVarintField(out, 6, shareNetEnabled ? 1 : 0);  // shareEnabled
-        writeVarintField(out, 7, 1);                        // screenOn = true
+        writeVarintField(out, 7, screenOn ? 1 : 0);         // screenOn
         writeVarintField(out, 8, 1);                        // d2dSupported = true
         return out.toByteArray();
     }
 
+    /** Single-pass formatter for RemoteConfigStatus (8x fewer wire scans). */
     static String formatRemoteConfigStatus(byte[] data) {
-        return "airplane=" + (readVarintField(data, 1, 0) != 0)
-                + " wifi=" + (readVarintField(data, 2, 0) != 0)
-                + " ap=" + (readVarintField(data, 3, 0) != 0)
-                + " wifiConn=" + (readVarintField(data, 4, 0) != 0)
-                + " data=" + (readVarintField(data, 5, 0) != 0)
-                + " share=" + (readVarintField(data, 6, 0) != 0)
-                + " screenOn=" + (readVarintField(data, 7, 1) != 0)
-                + " d2d=" + (readVarintField(data, 8, 0) != 0);
+        long f1 = 0, f2 = 0, f3 = 0, f4 = 0, f5 = 0, f6 = 0, f7 = 1, f8 = 0;
+        if (data != null) {
+            Reader in = new Reader(data);
+            while (in.next()) {
+                if (in.wire == 0) {
+                    switch (in.field) {
+                        case 1: f1 = in.value; break; case 2: f2 = in.value; break;
+                        case 3: f3 = in.value; break; case 4: f4 = in.value; break;
+                        case 5: f5 = in.value; break; case 6: f6 = in.value; break;
+                        case 7: f7 = in.value; break; case 8: f8 = in.value; break;
+                        default: break;
+                    }
+                }
+            }
+        }
+        return "airplane=" + (f1 != 0) + " wifi=" + (f2 != 0) + " ap=" + (f3 != 0)
+                + " wifiConn=" + (f4 != 0) + " data=" + (f5 != 0) + " share=" + (f6 != 0)
+                + " screenOn=" + (f7 != 0) + " d2d=" + (f8 != 0);
     }
 
+    /** Single-pass decoder for MasterSlaveNetworkInfoUpdate (10x fewer wire scans). */
     static MasterNetworkInfo parseMasterNetworkInfo(byte[] data) {
-        return new MasterNetworkInfo(
-                (int) readVarintField(data, 1, 0),
-                readStringFields(data, 2),
-                readStringFields(data, 3),
-                readStringFields(data, 4),
-                (int) readVarintField(data, 5, 1400),
-                readStringField(data, 6),
-                (int) readVarintField(data, 7, 1400),
-                (int) readVarintField(data, 8, 0),
-                (int) readVarintField(data, 9, 0),
-                readStringField(data, 10));
+        int slotId = 0, cellMtu = 1400, chlMtu = 1400, cid = 0, protoType = 0;
+        String chlAddr = "", chlAddrV6 = "";
+        List<String> cellAddrs = new ArrayList<>(2);
+        List<String> dnses = new ArrayList<>(4);
+        List<String> gateways = new ArrayList<>(2);
+        if (data != null) {
+            Reader in = new Reader(data);
+            while (in.next()) {
+                if (in.wire == 0) {
+                    switch (in.field) {
+                        case 1: slotId = (int) in.value; break;
+                        case 5: cellMtu = (int) in.value; break;
+                        case 7: chlMtu = (int) in.value; break;
+                        case 8: cid = (int) in.value; break;
+                        case 9: protoType = (int) in.value; break;
+                        default: break;
+                    }
+                } else if (in.wire == 2) {
+                    switch (in.field) {
+                        case 2: cellAddrs.add(in.string()); break;
+                        case 3: dnses.add(in.string()); break;
+                        case 4: gateways.add(in.string()); break;
+                        case 6: chlAddr = in.string(); break;
+                        case 10: chlAddrV6 = in.string(); break;
+                        default: break;
+                    }
+                }
+            }
+        }
+        return new MasterNetworkInfo(slotId, cellAddrs, dnses, gateways,
+                cellMtu, chlAddr, chlMtu, cid, protoType, chlAddrV6);
+    }
+
+    private static void writeTag(ByteArrayOutputStream out, int fieldNumber, int wireType) {
+        if (fieldNumber < 1 || fieldNumber > MAX_FIELD_NUMBER) {
+            throw new IllegalArgumentException("Invalid protobuf fieldNumber: " + fieldNumber);
+        }
+        writeRawVarint(out, ((long) fieldNumber << 3) | wireType);
     }
 
     static void writeVarintField(ByteArrayOutputStream out, int fieldNumber, long value) {
-        writeRawVarint(out, ((long) fieldNumber << 3));
+        writeTag(out, fieldNumber, 0);
         writeRawVarint(out, value);
     }
 
@@ -145,7 +184,7 @@ final class MiniProtobuf {
     }
 
     static void writeBytesField(ByteArrayOutputStream out, int fieldNumber, byte[] bytes) {
-        writeRawVarint(out, ((long) fieldNumber << 3) | 2L);
+        writeTag(out, fieldNumber, 2);
         writeRawVarint(out, bytes.length);
         out.write(bytes, 0, bytes.length);
     }
@@ -159,23 +198,26 @@ final class MiniProtobuf {
         out.write((int) v);
     }
 
+    /** Protobuf scalar merge semantics: last occurrence on the wire wins. */
     static long readVarintField(byte[] data, int targetField, long defaultValue) {
         if (data == null) return defaultValue;
         Reader in = new Reader(data);
         long result = defaultValue;
-        boolean found = false;
         while (in.next()) {
-            if (!found && in.field == targetField && in.wire == 0) {
-                result = in.value;
-                found = true;
-            }
+            if (in.field == targetField && in.wire == 0) result = in.value;
         }
         return result;
     }
 
+    /** Protobuf scalar merge semantics: last occurrence on the wire wins. */
     static String readStringField(byte[] data, int targetField) {
-        List<String> list = readStringFields(data, targetField);
-        return list.isEmpty() ? "" : list.get(0);
+        if (data == null) return "";
+        Reader in = new Reader(data);
+        String result = "";
+        while (in.next()) {
+            if (in.field == targetField && in.wire == 2) result = in.string();
+        }
+        return result;
     }
 
     static List<String> readStringFields(byte[] data, int targetField) {
@@ -183,9 +225,7 @@ final class MiniProtobuf {
         if (data == null) return result;
         Reader in = new Reader(data);
         while (in.next()) {
-            if (in.field == targetField && in.wire == 2) {
-                result.add(new String(data, in.offset, in.length, StandardCharsets.UTF_8));
-            }
+            if (in.field == targetField && in.wire == 2) result.add(in.string());
         }
         return result;
     }
@@ -196,6 +236,10 @@ final class MiniProtobuf {
         long value;
 
         Reader(byte[] data) { this.data = data; }
+
+        String string() {
+            return new String(data, offset, length, StandardCharsets.UTF_8);
+        }
 
         boolean next() {
             if (pos == data.length) return false;

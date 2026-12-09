@@ -106,8 +106,8 @@ int eth_try_handle_ndp(struct eth_session *s, const uint8_t *pkt, size_t len) {
     if (type == 133) { /* Router Solicitation */
         if (__atomic_load_n(&s->p2p_v6_active, __ATOMIC_ACQUIRE)) {
             int unspec = !is_nonzero_bytes(ip6 + 8, 16);
-            eth_send_ra(s, unspec ? ALL_NODES_MAC : (pkt + 6),
-                        unspec ? ALL_NODES_IP6 : (ip6 + 8), RA_ROUTER_LIFETIME);
+            eth_refresh_ra(s, unspec ? ALL_NODES_MAC : (pkt + 6),
+                        unspec ? ALL_NODES_IP6 : (ip6 + 8));
         }
         return 1;
     }
@@ -151,6 +151,7 @@ void eth_handle_arp(struct eth_session *s, const uint8_t *pkt, size_t len) {
     if (len < 42) return;
     if (pkt[14] != 0x00 || pkt[15] != 0x01 || pkt[16] != 0x08 || pkt[17] != 0x00) return;
     if (pkt[18] != 6 || pkt[19] != 4 || pkt[20] != 0x00 || pkt[21] != 0x01) return;
+    if ((pkt[6] & 1) || (pkt[22] & 1) || !is_nonzero_bytes(pkt + 22, 6)) return;
     if (memcmp(pkt + 38, ETH_GW_IP, 4) != 0) return;
 
     uint8_t rep[42];
@@ -176,7 +177,13 @@ int eth_try_handle_dhcp(struct eth_session *s, const uint8_t *pkt, size_t len, s
     if (sport != 68 || dport != 67) return 0;
 
     const uint8_t *dhcp = udp + 8;
-    size_t dhcp_len = len - (ETH_HDR_LEN + ihl + 8);
+    size_t udp_len = ((size_t)udp[4] << 8) | udp[5];
+    if (udp_len < 8 + 240 || udp_len > len - ETH_HDR_LEN - ihl) return 1;
+    if ((udp[6] | udp[7]) != 0
+            && udp_ipv4_csum(pkt + ETH_HDR_LEN + 12, pkt + ETH_HDR_LEN + 16, udp, udp_len) != 0xFFFFu) {
+        return 1;
+    }
+    size_t dhcp_len = udp_len - 8;
     if (dhcp[0] != 1) return 1;
     if (memcmp(dhcp + 236, "\x63\x82\x53\x63", 4) != 0) return 1;
 
@@ -267,22 +274,23 @@ int eth_try_handle_dhcp(struct eth_session *s, const uint8_t *pkt, size_t len, s
 
 void eth_try_handle_gw_icmp(struct eth_session *s, const uint8_t *pkt, size_t len, size_t ihl) {
     if (len < ETH_HDR_LEN + ihl + 8 || len > ETH_HDR_LEN + MAX_PKT) return;
-    if (pkt[ETH_HDR_LEN + ihl] != 8) return;
+    const uint8_t *in_icmp = pkt + ETH_HDR_LEN + ihl;
+    size_t icmp_len = len - ETH_HDR_LEN - ihl;
+    if (in_icmp[0] != 8 || in_icmp[1] != 0 || inet_csum(in_icmp, icmp_len) != 0) return;
     uint8_t rep[ETH_HDR_LEN + MAX_PKT];
-    memcpy(rep, pkt, len);
     memcpy(rep, pkt + 6, 6);
     memcpy(rep + 6, ETH_GW_MAC, 6);
+    memcpy(rep + 12, pkt + 12, len - 12);
     uint8_t *ip = rep + ETH_HDR_LEN;
+    /* Swapping src and dst preserves the IPv4 header 1's-complement checksum identically. */
     memcpy(ip + 12, ETH_GW_IP, 4);
     memcpy(ip + 16, pkt + ETH_HDR_LEN + 12, 4);
-    ip[10] = 0; ip[11] = 0;
-    uint16_t ics = inet_csum(ip, ihl);
-    ip[10] = (uint8_t)(ics >> 8); ip[11] = (uint8_t)(ics & 0xFF);
     uint8_t *icmp = ip + ihl;
-    size_t icmp_len = len - ETH_HDR_LEN - ihl;
     icmp[0] = 0;
-    icmp[2] = 0; icmp[3] = 0;
-    uint16_t ccs = inet_csum(icmp, icmp_len);
-    icmp[2] = (uint8_t)(ccs >> 8); icmp[3] = (uint8_t)(ccs & 0xFF);
+    /* Incremental ICMP checksum update for type 8 -> 0 (+0x0800 in 1's-complement). */
+    uint32_t ccs = (((uint32_t)icmp[2] << 8) | icmp[3]) + 0x0800u;
+    ccs = (ccs & 0xFFFFu) + (ccs >> 16);
+    icmp[2] = (uint8_t)(ccs >> 8);
+    icmp[3] = (uint8_t)(ccs & 0xFF);
     eth_write_frame(s, rep, len);
 }

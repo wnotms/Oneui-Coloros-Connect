@@ -83,39 +83,73 @@ final class CompatSupport {
                 : getGlobalBoolean(context.getContentResolver(), key, defaultValue);
     }
 
+    private static int hexNibble(char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    }
+
+    /** Strict unicast MAC check (XX:XX:XX:XX:XX:XX, excluding 00:.. and Android placeholder 02:00:..). */
     static boolean isValidMac(String mac) {
-        return mac != null && mac.length() == 17
-                && !"02:00:00:00:00:00".equals(mac)
-                && !"00:00:00:00:00:00".equals(mac);
+        if (mac == null || mac.length() != 17) return false;
+        int b0 = 0, anyNonZero = 0, nonZeroTail = 0;
+        for (int i = 0; i < 6; i++) {
+            if (i > 0 && mac.charAt(i * 3 - 1) != ':') return false;
+            int hi = hexNibble(mac.charAt(i * 3));
+            int lo = hexNibble(mac.charAt(i * 3 + 1));
+            if (hi < 0 || lo < 0) return false;
+            int b = (hi << 4) | lo;
+            if (i == 0) b0 = b;
+            else nonZeroTail |= b;
+            anyNonZero |= b;
+        }
+        if (anyNonZero == 0 || (b0 & 1) != 0) return false;
+        return !(b0 == 0x02 && nonZeroTail == 0);
     }
 
     /**
-     * Validates a Wi-Fi Direct gateway IPv4 address: any RFC 1918 private IPv4
-     * excluding the BT TAP subnet (192.168.199.0/24), vdata0 (10.250.0.0/30),
-     * and native Ethernet eth9 (10.250.1.0/30).
+     * Validates a Wi-Fi Direct gateway IPv4 address matching C is_valid_p2p_gateway:
+     * strict RFC 1918 dotted-quad (no trailing dots or leading zeros), excluding BT TAP
+     * (192.168.199.0/24), vdata0 (10.250.0.0/30), and eth9 (10.250.1.0/30).
      */
     static boolean isValidP2pGateway(String ip) {
         if (TextUtils.isEmpty(ip)) return false;
-        String trimmed = ip.trim();
-        String[] parts = trimmed.split("\\.");
-        if (parts.length != 4) return false;
-        int[] o = new int[4];
-        for (int i = 0; i < 4; i++) {
-            if (parts[i].isEmpty() || parts[i].length() > 3) return false;
-            int v = 0;
-            for (int j = 0; j < parts[i].length(); j++) {
-                char c = parts[i].charAt(j);
-                if (c < '0' || c > '9') return false;
-                v = v * 10 + (c - '0');
+        int start = 0, end = ip.length();
+        while (start < end && ip.charAt(start) <= ' ') start++;
+        while (end > start && ip.charAt(end - 1) <= ' ') end--;
+        if (end - start < 7 || end - start > 15) return false;
+        int o0 = 0, o1 = 0, o2 = 0, o3 = 0;
+        int part = 0, pos = start;
+        while (part < 4) {
+            if (pos >= end) return false;
+            int digits = 0, val = 0;
+            char first = ip.charAt(pos);
+            while (pos < end) {
+                char c = ip.charAt(pos);
+                if (c == '.') break;
+                if (c < '0' || c > '9' || digits == 3) return false;
+                val = val * 10 + (c - '0');
+                digits++;
+                pos++;
             }
-            if (v > 255) return false;
-            o[i] = v;
+            if (digits == 0 || (digits > 1 && first == '0') || val > 255) return false;
+            if (part == 0) o0 = val;
+            else if (part == 1) o1 = val;
+            else if (part == 2) o2 = val;
+            else o3 = val;
+            part++;
+            if (part < 4) {
+                if (pos >= end || ip.charAt(pos) != '.') return false;
+                pos++;
+            }
         }
-        if (o[0] == 192 && o[1] == 168 && o[2] == 199) return false;
-        if (o[0] == 10 && o[1] == 250 && (o[2] == 0 || o[2] == 1) && o[3] < 4) return false;
-        return o[0] == 10
-                || (o[0] == 172 && o[1] >= 16 && o[1] <= 31)
-                || (o[0] == 192 && o[1] == 168);
+        if (pos != end) return false;
+        if (o0 == 192 && o1 == 168 && o2 == 199) return false;
+        if (o0 == 10 && o1 == 250 && (o2 == 0 || o2 == 1) && o3 < 4) return false;
+        return o0 == 10
+                || (o0 == 172 && o1 >= 16 && o1 <= 31)
+                || (o0 == 192 && o1 == 168);
     }
 
     /** Strips optional %iface zone suffix from an IPv6 literal. */
@@ -127,31 +161,21 @@ final class CompatSupport {
     }
 
     /**
-     * Validates a Wi-Fi Direct gateway IPv6 address (typically link-local fe80::...
-     * or global/ULA unicast, excluding loopback, multicast, unspecified, and our
-     * internal eth9/vdata0 ULA prefix fd59:7ab9::/32).
+     * Validates a Wi-Fi Direct gateway IPv6 address matching C is_valid_p2p_gateway6:
+     * strictly link-local fe80::/10 unicast (required by native P2P route helper).
      */
     static boolean isValidP2pGateway6(String ip) {
         String clean = stripIpv6Zone(ip);
         if (clean.isEmpty() || !clean.contains(":") || clean.length() > 45) return false;
         for (int i = 0; i < clean.length(); i++) {
             char c = clean.charAt(i);
-            boolean ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
-                    || (c >= 'A' && c <= 'F') || c == ':';
-            if (!ok) return false;
+            if (hexNibble(c) < 0 && c != ':') return false;
         }
         try {
             InetAddress addr = InetAddress.getByName(clean);
             if (!(addr instanceof Inet6Address)) return false;
-            if (addr.isAnyLocalAddress() || addr.isLoopbackAddress() || addr.isMulticastAddress()) {
-                return false;
-            }
             byte[] b = addr.getAddress();
-            if ((b[0] & 0xFF) == 0xFD && (b[1] & 0xFF) == 0x59
-                    && (b[2] & 0xFF) == 0x7A && (b[3] & 0xFF) == 0xB9) {
-                return false;
-            }
-            return true;
+            return (b[0] & 0xFF) == 0xFE && (b[1] & 0xC0) == 0x80;
         } catch (Throwable ignored) {
             return false;
         }
@@ -178,25 +202,19 @@ final class CompatSupport {
 
     static byte[] parseMacBytes(String mac) {
         if (!isValidMac(mac)) return null;
-        String[] parts = mac.split(":");
-        if (parts.length != 6) return null;
         byte[] out = new byte[6];
         for (int i = 0; i < 6; i++) {
-            try {
-                out[i] = (byte) Integer.parseInt(parts[i], 16);
-            } catch (NumberFormatException ignored) {
-                return null;
-            }
+            out[i] = (byte) ((hexNibble(mac.charAt(i * 3)) << 4) | hexNibble(mac.charAt(i * 3 + 1)));
         }
         return out;
     }
 
-    /** Validates a Linux Wi-Fi Direct group interface name (e.g. p2p-wlan0-0, p2p-p2p0-0). */
+    /** Validates a Linux Wi-Fi Direct group interface name matching C is_valid_p2p_iface (len 5..15). */
     static boolean isValidP2pIface(String iface) {
         if (TextUtils.isEmpty(iface)) return false;
         String trimmed = iface.trim();
-        if (!trimmed.startsWith("p2p-") || trimmed.length() > 15) return false;
-        for (int i = 0; i < trimmed.length(); i++) {
+        if (trimmed.length() < 5 || trimmed.length() > 15 || !trimmed.startsWith("p2p-")) return false;
+        for (int i = 4; i < trimmed.length(); i++) {
             char c = trimmed.charAt(i);
             boolean ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
             if (!ok) return false;
@@ -257,10 +275,10 @@ final class CompatSupport {
 
     static byte[] decodeHex(String hex) {
         if (hex == null || hex.isEmpty() || (hex.length() & 1) != 0) return null;
-        byte[] out = new byte[hex.length() / 2];
+        byte[] out = new byte[hex.length() >>> 1];
         for (int i = 0; i < out.length; i++) {
-            int hi = Character.digit(hex.charAt(i * 2), 16);
-            int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
+            int hi = hexNibble(hex.charAt(i << 1));
+            int lo = hexNibble(hex.charAt((i << 1) | 1));
             if (hi < 0 || lo < 0) return null;
             out[i] = (byte) ((hi << 4) | lo);
         }

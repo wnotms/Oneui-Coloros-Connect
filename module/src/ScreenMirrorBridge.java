@@ -100,6 +100,7 @@ final class ScreenMirrorBridge {
             module.hook(setCastState).intercept(chain -> {
                 Object res = chain.proceed();
                 publishMirrorState();
+                if (readCastState() == 0) VirtualCommBridge.getInstance().onCastIdle();
                 return res;
             });
             module.hook(setConnectState).intercept(chain -> {
@@ -159,9 +160,19 @@ final class ScreenMirrorBridge {
     }
 
     private Phone selectPhone(List<?> devices, ClassLoader cl) throws ReflectiveOperationException {
+        Object device = selectConnectedPhone(devices, cl);
+        if (device == null) return null;
+        Class<?> type = device.getClass();
+        String id = (String) type.getMethod("getProtocolDeviceId").invoke(device);
+        String name = (String) type.getMethod("getDisplayName").invoke(device);
+        List<?> types = (List<?>) type.getMethod("getConnectedTypes").invoke(device);
+        return new Phone(id, name == null ? "" : name, types);
+    }
+
+    static Object selectConnectedPhone(List<?> devices, ClassLoader cl) throws ReflectiveOperationException {
         Class<?> global = Class.forName("com.oplus.sdp.ub.u", false, cl);
         Object stockId = global.getField("l").get(null);
-        Phone candidate = null;
+        Object candidate = null;
         int connectedCount = 0;
         for (Object device : devices) {
             if (device == null) continue;
@@ -172,9 +183,7 @@ final class ScreenMirrorBridge {
                     || !kind.name().equals("PHONE") || !state.name().equals("CONNECTED")) continue;
             String id = (String) type.getMethod("getProtocolDeviceId").invoke(device);
             if (id == null || id.isEmpty()) continue;
-            String name = (String) type.getMethod("getDisplayName").invoke(device);
-            List<?> types = (List<?>) type.getMethod("getConnectedTypes").invoke(device);
-            candidate = new Phone(id, name == null ? "" : name, types);
+            candidate = device;
             if (id.equals(stockId)) return candidate;
             connectedCount++;
         }

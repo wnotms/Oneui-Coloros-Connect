@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.3.2 (2026-12-09)
+
+### Cross-Device File Management (DFS Phase 1) & Anti-Freeze Hardening
+- **Cross-Device File Management Server Mode (`DfsCompat`, `com.oplus.dfs 15.1.0`)**:
+  - Enabled phone-to-tablet file browsing, reading, and writing on One UI 7 without ColorOS system `OplusStorageManager`, `OplusWifiManager`, or `/mnt/dfs` FUSE daemon dependencies; stubbed `FuseFS` JNI entry points safely (preserving Java `setLastModified` timestamps for `native_utimes`) and ensured clean BT disconnect teardown without zombie processes.
+  - Added `com.oplus.dfs` to `LinkerCompat`, `scope.list`, `sysconfig` Doze whitelist, and `build_mac_module.py` optional OEM APK packaging (`DFS_15.1.0.apk`).
+- **Dual-Side Anti-Freeze Keep-Alive (`DfsCompat`)**:
+  - **Tablet-side (One UI Freecess)**: Added an `AccessoryFramework`-hosted `IDeathCallback.getAppName` synchronous Binder keep-alive (500 ms, auto-stopped via `DeathRecipient`) to prevent Samsung's 5 s screen-off FreecessController from freezing `com.oplus.dfs` mid-stream.
+  - **Phone-side (ColorOS 17 `OplusHansManager` LcdOn Battery Freezer)**: Fixed the recurring 12-second unplugged freeze (`StreamReceiver` 5 s pipe timeout `errorCode: 15` / `__fuse_simple_request` ANR in `com.coloros.filemanager`) on unmodified ColorOS 17 phones by adding an idle-aware 1.5 s 1-byte channel-120 wake frame on active Wi-Fi P2P / LAN transports (`OafCommonChannelTransport`). The frame crosses `com.heytap.accessory`'s synchronous `IServiceChannelCallback` Binder to trigger HANS `SyncBinder` unfreeze, is serialized against normal sends, is cleanly discarded by `ICDF.PacketAssemble` (length <= 8) with zero protocol or idle-disconnect side effects, and stops immediately on transport close.
+
+### Communication Sharing, WebUI & Reliability
+- **Communication Sharing & Tile / Network Status**:
+  - Fixed Communication Sharing Quick Settings tile toggling, screen-on state propagation in DMTP capabilities & `SlaveConfigStatus`, live `MasterNetworkInfo` MTU/DNS refresh, and post-cast P2P idle handling.
+  - Added live **IPv6 Dual-Stack** WebUI toggle (`CompatPrefs.KEY_SHARE_IPV6`) persisted via non-exported `WebUiPreferenceReceiver` and propagated immediately to active sharing sessions.
+- **KernelSU WebUI Performance & Live Status (`ksu_webroot/index.html`)**:
+  - Improved WebUI opening responsiveness and live Communication Sharing network status visibility.
+- **Native Bridge, Routing & Verification**:
+  - Hardened IPv4/IPv6 validation parity, packet translation, routing rollback, and `VirtualDataEthService` lifecycle.
+  - Added formal BFS & property-based test suites (`tests/PropertyTests.java`, `tests/prop_bridge.c`, `tests/test_properties.py`) covering `GatewayCommands`, `MiniProtobuf`, `VirtualCommProtocol`, `CompatSupport`/`CompatPrefs`, `BtTapBridge`, `HookLookup`, `DfsCompat` peer keep-alive invariants, native bridge packet/L2 logic, and shell routing/installer security.
+
 ## v1.3.1 (2026-11-30)
 
 ### Native Bridge Modularization & IPv6 Hardening
