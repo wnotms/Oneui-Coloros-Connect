@@ -1,11 +1,15 @@
 package local.tabs9.opluscompat;
 
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.IInterface;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.RemoteException;
 import android.os.SystemClock;
 import android.util.Log;
@@ -50,8 +54,8 @@ final class DfsCompat {
     private static final int TRANSPORT_BT = 2;
     private static final int TRANSPORT_WIFI_LAN = 8;
     private static final int MSG_PEER_AGENT_DOWN = 10;
-    private static final long FREECESS_KEEPALIVE_INTERVAL_MS = 500L;
-    static final long PEER_HANS_KEEPALIVE_INTERVAL_MS = 1500L;
+    static final long FREECESS_KEEPALIVE_INTERVAL_MS = 1500L;
+    static final long PEER_HANS_KEEPALIVE_INTERVAL_MS = 2500L;
     private static final byte[] PEER_WAKE_PAYLOAD = new byte[] { 0 };
 
     private static final Object KEEPALIVE_LOCK = new Object();
@@ -60,6 +64,8 @@ final class DfsCompat {
     private static Runnable sKeepAliveTask;
     private static IBinder sTrackedDfsBinder;
     private static IBinder.DeathRecipient sTrackedDeathRecipient;
+    private static boolean sFreecessScreenReceiverRegistered;
+    private static boolean sTabletScreenInteractive = true;
 
     private static final Object PEER_WAKE_LOCK = new Object();
     private static final Map<Object, PeerWakeState> sPeerWakeStates = new IdentityHashMap<>();
@@ -141,6 +147,7 @@ final class DfsCompat {
             return;
         }
         synchronized (KEEPALIVE_LOCK) {
+            ensureFreecessScreenReceiverLocked();
             stopFreecessKeepAliveLocked(false);
             if (sKeepAliveHandler == null) {
                 HandlerThread thread = new HandlerThread("TabS9DfsKeepAlive");
@@ -165,6 +172,11 @@ final class DfsCompat {
             Runnable task = new Runnable() {
                 @Override
                 public void run() {
+                    synchronized (KEEPALIVE_LOCK) {
+                        if (sKeepAliveGeneration != gen || sTabletScreenInteractive) {
+                            return;
+                        }
+                    }
                     boolean alive = false;
                     try {
                         if (binder.isBinderAlive()) {
@@ -182,17 +194,67 @@ final class DfsCompat {
                         if (sKeepAliveGeneration != gen) {
                             return;
                         }
-                        if (alive) {
-                            sKeepAliveHandler.postDelayed(this, FREECESS_KEEPALIVE_INTERVAL_MS);
-                        } else {
+                        if (!alive) {
                             stopFreecessKeepAliveLocked(true);
+                        } else if (!sTabletScreenInteractive) {
+                            sKeepAliveHandler.postDelayed(this, FREECESS_KEEPALIVE_INTERVAL_MS);
                         }
                     }
                 }
             };
             sKeepAliveTask = task;
-            Log.i(TAG, "DFS Freecess keep-alive started for com.oplus.dfs");
-            sKeepAliveHandler.postDelayed(task, FREECESS_KEEPALIVE_INTERVAL_MS);
+            if (!sTabletScreenInteractive) {
+                Log.i(TAG, "DFS Freecess keep-alive started for com.oplus.dfs (screen-off, interval="
+                        + FREECESS_KEEPALIVE_INTERVAL_MS + "ms)");
+                sKeepAliveHandler.postDelayed(task, FREECESS_KEEPALIVE_INTERVAL_MS);
+            } else {
+                Log.i(TAG, "DFS Freecess keep-alive armed for com.oplus.dfs (paused while screen-on)");
+            }
+        }
+    }
+
+    private static void ensureFreecessScreenReceiverLocked() {
+        if (sFreecessScreenReceiverRegistered) {
+            return;
+        }
+        Context ctx = CompatSupport.currentApplication();
+        if (ctx == null) {
+            sTabletScreenInteractive = false;
+            return;
+        }
+        try {
+            PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                sTabletScreenInteractive = pm.isInteractive();
+            }
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            filter.addAction(Intent.ACTION_SCREEN_OFF);
+            ctx.registerReceiver(new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent == null) return;
+                    boolean interactive = Intent.ACTION_SCREEN_ON.equals(intent.getAction());
+                    synchronized (KEEPALIVE_LOCK) {
+                        sTabletScreenInteractive = interactive;
+                        if (sKeepAliveHandler == null || sKeepAliveTask == null) {
+                            return;
+                        }
+                        sKeepAliveHandler.removeCallbacks(sKeepAliveTask);
+                        if (!interactive) {
+                            Log.i(TAG, "DFS Freecess keep-alive resumed on screen-off");
+                            sKeepAliveHandler.postDelayed(
+                                    sKeepAliveTask, FREECESS_KEEPALIVE_INTERVAL_MS);
+                        } else {
+                            Log.i(TAG, "DFS Freecess keep-alive paused on screen-on");
+                        }
+                    }
+                }
+            }, filter, Context.RECEIVER_EXPORTED);
+            sFreecessScreenReceiverRegistered = true;
+        } catch (Throwable error) {
+            sTabletScreenInteractive = false;
+            Log.w(TAG, "Could not register DFS screen-state receiver; keeping Freecess heartbeat active", error);
         }
     }
 

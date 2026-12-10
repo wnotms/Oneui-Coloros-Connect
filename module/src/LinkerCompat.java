@@ -91,7 +91,7 @@ public final class LinkerCompat extends XposedModule {
                 adaptTransportStart();
                 SecurePairLink securePairLink = new SecurePairLink();
                 new BluetoothCompat().install(this, loader, securePairLink);
-                new BleScanThrottleGuard().install(this);
+                new BleScanThrottleGuard().install(this, loader);
                 securePairLink.install(this, loader);
                 new PairingAgentStartup().install(this, loader);
                 new SenselessReconnect().install(this, loader);

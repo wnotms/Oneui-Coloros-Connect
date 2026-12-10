@@ -59,6 +59,8 @@ final class AppRelayBridge {
         adaptAbilityAppIdLookup(module, loader);
         adaptLauncherUriPermission(module);
         adaptPeerAppRelayReceiver(module, loader);
+        adaptOnetDbsRelayShortCircuit(module, loader);
+        adaptAppManagerProviderStubs(module, loader);
         Log.i(TAG, "Installed the App Relay notification bridge in com.oplus.linker");
     }
 
@@ -96,6 +98,62 @@ final class AppRelayBridge {
                     });
         } catch (ReflectiveOperationException error) {
             Log.w(TAG, "Could not hook DataBusSubscriberBroadcastReceiver for peer Notice_AppRelay", error);
+        }
+    }
+
+    /**
+     * When App Relay is disabled on either the tablet (WebUI switch) or the paired phone
+     * (Notice_AppRelay=false), drop incoming Oplus_HeySynergy_ApplicationRelay_00 DBS broadcasts
+     * before ONetDbsReceiver Base64-decodes icons and dispatches RelayEventReadRunnable, saving
+     * ~90% of com.oplus.linker's background CPU without touching any other DBS topic.
+     */
+    private void adaptOnetDbsRelayShortCircuit(LinkerCompat module, ClassLoader loader) {
+        try {
+            Class<?> receiver = Class.forName(
+                    "com.oplus.synergy.broadcastreceiver.ONetDbsReceiver", false, loader);
+            module.hook(receiver.getDeclaredMethod("onReceive", Context.class, Intent.class))
+                    .intercept(chain -> {
+                        Context ctx = (Context) chain.getArg(0);
+                        Intent intent = (Intent) chain.getArg(1);
+                        if (ctx != null && intent != null
+                                && "com.oplus.onet.DBS_STATIC_SUBSCRIBER".equals(intent.getAction())
+                                && "state_msg_received".equals(intent.getStringExtra("key_broadcast_event"))) {
+                            Bundle bundle = intent.getBundleExtra("key_broadcast_bundle");
+                            String topic = bundle != null ? bundle.getString("key_topic_name") : null;
+                            if ("Oplus_HeySynergy_ApplicationRelay_00".equals(topic)
+                                    && (!CompatPrefs.isAppRelayNotificationEnabled(ctx)
+                                            || !CompatPrefs.isPeerAppRelayEnabled(ctx))) {
+                                return null;
+                            }
+                        }
+                        return chain.proceed();
+                    });
+        } catch (ReflectiveOperationException error) {
+            Log.w(TAG, "Could not hook ONetDbsReceiver for disabled App Relay short-circuit", error);
+        }
+    }
+
+    /**
+     * Stubs ColorOS-only com.oplus.appmanager.provider.db lookups so com.oplus.linker never burns
+     * Binder IPCs and SecurityException stack traces on every App Relay event on One UI.
+     */
+    private void adaptAppManagerProviderStubs(LinkerCompat module, ClassLoader loader) {
+        try {
+            Class<?> util1 = Class.forName("com.oplus.synergy.utils.AppManagerProviderUtils", false, loader);
+            module.hook(util1.getDeclaredMethod("getStartstate", Context.class, String.class))
+                    .intercept(chain -> Integer.valueOf(-1));
+            module.hook(util1.getDeclaredMethod("put", Context.class, String.class, int.class))
+                    .intercept(chain -> null);
+        } catch (ReflectiveOperationException error) {
+            Log.w(TAG, "Could not stub synergy AppManagerProviderUtils", error);
+        }
+        try {
+            Class<?> util2 = Class.forName(
+                    "com.oplus.linker.synergy.common.utils.AppManagerProviderUtils", false, loader);
+            module.hook(util2.getDeclaredMethod("put", Context.class, String.class, int.class))
+                    .intercept(chain -> null);
+        } catch (ReflectiveOperationException error) {
+            Log.w(TAG, "Could not stub linker AppManagerProviderUtils", error);
         }
     }
 

@@ -33,7 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Coordinates the high-speed Wi-Fi P2P transport for Communication Sharing:
  * - Event-driven ConnectivityManager / WifiP2pManager / WifiManager callbacks (zero polling).
  * - Automatic P2P negotiation, IPv4 + IPv6 gateway dispatch, and SlaveMasterIpv6Sync (msgId=209).
- * - Power-saving screen-off downgrade: after 3 minutes of screen-off (when no Screen Mirroring
+ * - Power-saving screen-off downgrade: after 60 seconds of screen-off (when no Screen Mirroring
  *   or App Relay session is active), releases Wi-Fi Direct and smoothly downgrades to the
  *   low-power Bluetooth RFCOMM channel, then instantly restores Wi-Fi P2P on screen-on.
  */
@@ -43,7 +43,7 @@ final class P2pChannelCoordinator {
     private static final int MAX_P2P_NEGOTIATION_CHECKS = 6;
     private static final long P2P_REQUEST_COOLDOWN_MS = 15000L;
     private static final long P2P_CHANNEL_RETRY_MS = 10000L;
-    private static final long SCREEN_OFF_P2P_DOWNGRADE_MS = 3L * 60L * 1000L;
+    private static final long SCREEN_OFF_P2P_DOWNGRADE_MS = 60L * 1000L;
 
     interface Host {
         Context getAppContext();

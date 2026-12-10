@@ -34,6 +34,7 @@ public final class PropertyTests {
         propBtTapFramingResync();
         propHookLookup();
         propDfsPeerHansKeepAlive();
+        propBleScanPowerOptimizer();
         System.out.println("ALL JAVA PROOFS & PROPERTY TESTS PASSED.");
     }
 
@@ -90,7 +91,7 @@ public final class PropertyTests {
             }
         }
         assert visited.size() == 9; // 3 idle states (applied in {null,A,B}) + 6 awaiting states (sent != applied)
-        System.out.println("PROVED [1/7]: GatewayCommands FSM exhaustive BFS (" + visited.size()
+        System.out.println("PROVED [1/8]: GatewayCommands FSM exhaustive BFS (" + visited.size()
                 + " reachable states, " + transitions + " transitions, value-equality dedup)");
     }
 
@@ -180,7 +181,7 @@ public final class PropertyTests {
                 MiniProtobuf.formatRemoteConfigStatus(fuzz);
             } catch (IllegalArgumentException expected) {}
         }
-        System.out.println("PASSED [2/7]: MiniProtobuf properties (5,000 round-trip/merge + 2,000 fuzz + boundary proofs)");
+        System.out.println("PASSED [2/8]: MiniProtobuf properties (5,000 round-trip/merge + 2,000 fuzz + boundary proofs)");
     }
 
     private static void propVirtualCommProtocol() {
@@ -239,7 +240,7 @@ public final class PropertyTests {
             assert cap != null && cap.callShared == c && cap.smsShared == s && cap.dataShared == d
                     && cap.screenOn == sc && cap.forbidFlag == forbid;
         }
-        System.out.println("PASSED [3/7]: VirtualCommProtocol properties (5,000 DMTP/DC/Capability round-trips + >65535 guard)");
+        System.out.println("PASSED [3/8]: VirtualCommProtocol properties (5,000 DMTP/DC/Capability round-trips + >65535 guard)");
     }
 
     private static void propCompatSupportAndPrefs() {
@@ -299,7 +300,7 @@ public final class PropertyTests {
             assert CompatSupport.isValidMac(ms);
             assert Arrays.equals(mac, CompatSupport.parseMacBytes(ms));
         }
-        System.out.println("PASSED [4/7]: CompatSupport & CompatPrefs properties (Java-C parity, 2,000 hex/MAC round-trips)");
+        System.out.println("PASSED [4/8]: CompatSupport & CompatPrefs properties (Java-C parity, 2,000 hex/MAC round-trips)");
     }
 
     private static void propBtTapFramingResync() throws IOException {
@@ -342,7 +343,7 @@ public final class PropertyTests {
             assert received.size() == 1 : "Lost frame after noise on iteration " + t;
             assert Arrays.equals(received.get(0), ip);
         }
-        System.out.println("PASSED [5/7]: BtTapBridge stream resync property (500 adversarial 't','t',':' noise streams)");
+        System.out.println("PASSED [5/8]: BtTapBridge stream resync property (500 adversarial 't','t',':' noise streams)");
     }
 
     interface SampleIface {}
@@ -377,7 +378,7 @@ public final class PropertyTests {
         assert "ok".equals(f.get(new SampleTarget()));
         Field ifaceF = HookLookup.findDeclaredField(SampleTarget.class, "ifaceField", SampleIface.class, false);
         assert ifaceF.get(new SampleTarget()) instanceof SampleImpl;
-        System.out.println("PASSED [6/7]: HookLookup exact, fallback, ambiguity-rejection & field-access properties");
+        System.out.println("PASSED [6/8]: HookLookup exact, fallback, ambiguity-rejection & field-access properties");
     }
 
     private static void propDfsPeerHansKeepAlive() {
@@ -430,7 +431,75 @@ public final class PropertyTests {
             }
         }
         assert wakesSent > 50 : "Expected keep-alive wakes during idle stretches";
-        System.out.println("PASSED [7/7]: DfsCompat peer HANS SyncBinder keep-alive invariants ("
+        assert DfsCompat.FREECESS_KEEPALIVE_INTERVAL_MS >= 1000L
+                && DfsCompat.FREECESS_KEEPALIVE_INTERVAL_MS < 5000L;
+        System.out.println("PASSED [7/8]: DfsCompat peer HANS SyncBinder keep-alive invariants ("
                 + wakesSent + " wakes verified across 1000 simulated events)");
+    }
+
+    private static void propBleScanPowerOptimizer() {
+        final int OPP = -1; // ScanSettings.SCAN_MODE_OPPORTUNISTIC
+        final int LOW_POWER = 0;
+        final int BALANCED = 1;
+        final int LOW_LATENCY = 2;
+        final int AMBIENT = 3;
+        final int CUSTOM = BleScanThrottleGuard.SEM_SCAN_MODE_CUSTOM;
+
+        // 1. Duty-cycle invariants: screen-off <= 0.50% (>10x lower than LOW_POWER 5.13%),
+        //    screen-on idle <= 1.15% (>17x lower than BALANCED 19.9%).
+        double offDuty = (double) BleScanThrottleGuard.SCREEN_OFF_WINDOW_MS
+                / BleScanThrottleGuard.SCREEN_OFF_INTERVAL_MS;
+        double idleDuty = (double) BleScanThrottleGuard.SCREEN_ON_IDLE_WINDOW_MS
+                / BleScanThrottleGuard.SCREEN_ON_IDLE_INTERVAL_MS;
+        assert offDuty > 0.0 && offDuty <= 0.0051 : "Screen-off BLE duty cycle too high: " + offDuty;
+        assert idleDuty > 0.0 && idleDuty <= 0.0115 : "Screen-on idle BLE duty cycle too high: " + idleDuty;
+
+        // 2. Exhaustive 5 x 2 x 2 x 2 = 40 state matrix verification
+        int[] modes = {OPP, LOW_POWER, BALANCED, LOW_LATENCY, AMBIENT};
+        int checked = 0;
+        for (int req : modes) {
+            for (boolean screenOn : new boolean[]{false, true}) {
+                for (boolean connected : new boolean[]{false, true}) {
+                    for (boolean burst : new boolean[]{false, true}) {
+                        BleScanThrottleGuard.ScanPowerProfile p =
+                                BleScanThrottleGuard.computeScanPowerProfile(req, screenOn, connected, burst);
+                        checked++;
+                        if (req == OPP) {
+                            assert p.scanMode == OPP : "OPPORTUNISTIC must remain OPPORTUNISTIC";
+                        } else if (req == LOW_LATENCY) {
+                            if (burst) {
+                                assert p.scanMode == LOW_LATENCY : "Manual LOW_LATENCY burst must be honored";
+                            } else if (connected) {
+                                assert p.scanMode == OPP : "Post-burst connected LOW_LATENCY must drop to OPP";
+                            } else {
+                                assert p.isCustom() : "Post-burst disconnected LOW_LATENCY must use CUSTOM";
+                            }
+                        } else if (connected && !burst) {
+                            // Already connected & idle: 0% extra radio duty!
+                            assert p.scanMode == OPP : "Connected idle scan must be OPPORTUNISTIC: " + p;
+                        } else if (!screenOn) {
+                            // Disconnected screen-off: ultra-low 0.50% custom duty with HW APCF filters!
+                            assert p.scanMode == CUSTOM
+                                    && p.customWindowMs == BleScanThrottleGuard.SCREEN_OFF_WINDOW_MS
+                                    && p.customIntervalMs == BleScanThrottleGuard.SCREEN_OFF_INTERVAL_MS
+                                    : "Screen-off disconnected scan must use 0.50% CUSTOM: " + p;
+                        } else if (burst) {
+                            // Screen-on fast discovery burst: honor original mode for instant reconnect!
+                            assert p.scanMode == req : "Screen-on burst must preserve requested mode";
+                        } else {
+                            // Screen-on idle after burst: 1.10% custom duty (18x lower than BALANCED)!
+                            assert p.scanMode == CUSTOM
+                                    && p.customWindowMs == BleScanThrottleGuard.SCREEN_ON_IDLE_WINDOW_MS
+                                    && p.customIntervalMs == BleScanThrottleGuard.SCREEN_ON_IDLE_INTERVAL_MS
+                                    : "Screen-on idle scan must use 1.10% CUSTOM: " + p;
+                        }
+                    }
+                }
+            }
+        }
+        assert checked == 40;
+        System.out.println("PROVED [8/8]: BleScanThrottleGuard adaptive power policy exhaustive matrix ("
+                + checked + " states, off=" + String.format("%.2f%%", offDuty * 100.0)
+                + ", idle=" + String.format("%.2f%%", idleDuty * 100.0) + ", connected=0.00%)");
     }
 }
