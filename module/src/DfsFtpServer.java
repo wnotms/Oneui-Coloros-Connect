@@ -4,9 +4,11 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.database.ContentObserver;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.Parcel;
 import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
@@ -30,6 +32,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -65,10 +69,12 @@ final class DfsFtpServer implements Closeable {
 
     private static final Object SINGLETON_LOCK = new Object();
     private static DfsFtpServer sInstance;
+    private static boolean sPrefObserverRegistered;
 
     interface FtpBackend {
         void onSessionOpened();
         void onSessionClosed();
+        default void onServerStopped() {}
         int ensureConnected(int timeoutMs);
         List<DfsFtpBridgeProtocol.DfsEntry> listDir(String normalizedPath);
         DfsFtpBridgeProtocol.DfsEntry stat(String normalizedPath);
@@ -84,8 +90,50 @@ final class DfsFtpServer implements Closeable {
     private final int requestedPort;
     private final ServerSocket serverSocket;
     private final ExecutorService sessionPool;
+    private final Set<Socket> activeControlSockets = ConcurrentHashMap.newKeySet();
     private final Thread acceptThread;
     private volatile boolean stopped;
+
+    static void initPreferenceObserver(Context context) {
+        if (context == null) {
+            startIfNeeded();
+            return;
+        }
+        final Context appCtx = context.getApplicationContext() != null
+                ? context.getApplicationContext() : context;
+        synchronized (SINGLETON_LOCK) {
+            if (!sPrefObserverRegistered) {
+                sPrefObserverRegistered = true;
+                try {
+                    appCtx.getContentResolver().registerContentObserver(
+                            CompatPrefs.SETTINGS_URI.buildUpon()
+                                    .appendPath("global")
+                                    .appendPath(CompatPrefs.KEY_DFS_FTP_ENABLED)
+                                    .build(),
+                            false,
+                            new ContentObserver(new Handler(Looper.getMainLooper())) {
+                                @Override
+                                public void onChange(boolean selfChange) {
+                                    syncWithPreference(appCtx);
+                                }
+                            });
+                } catch (Throwable error) {
+                    sPrefObserverRegistered = false;
+                    Log.w(TAG, "Could not register DFS FTP preference observer", error);
+                }
+            }
+        }
+        syncWithPreference(appCtx);
+    }
+
+    static void syncWithPreference(Context context) {
+        boolean enabled = CompatPrefs.isDfsFtpEnabled(context);
+        if (enabled) {
+            startIfNeeded();
+        } else {
+            stopIfRunning("disabled in WebUI");
+        }
+    }
 
     static void startIfNeeded() {
         synchronized (SINGLETON_LOCK) {
@@ -101,6 +149,18 @@ final class DfsFtpServer implements Closeable {
                 Log.w(TAG, "Failed to start DFS loopback FTP server on port "
                         + DfsFtpBridgeProtocol.DEFAULT_FTP_PORT, error);
             }
+        }
+    }
+
+    static void stopIfRunning(String reason) {
+        DfsFtpServer running;
+        synchronized (SINGLETON_LOCK) {
+            running = sInstance;
+            sInstance = null;
+        }
+        if (running != null) {
+            running.close();
+            Log.i(TAG, "DFS loopback FTP server stopped (" + reason + ")");
         }
     }
 
@@ -151,10 +211,16 @@ final class DfsFtpServer implements Closeable {
     public void close() {
         stopped = true;
         closeQuietly(serverSocket);
+        for (Socket sock : activeControlSockets) {
+            closeQuietly(sock);
+        }
+        activeControlSockets.clear();
         sessionPool.shutdownNow();
+        backend.onServerStopped();
     }
 
     private void handleClient(Socket controlSocket) {
+        activeControlSockets.add(controlSocket);
         backend.onSessionOpened();
         ServerSocket passiveSocket = null;
         try {
@@ -559,6 +625,7 @@ final class DfsFtpServer implements Closeable {
         } catch (IOException ignored) {
             // Client closed connection
         } finally {
+            activeControlSockets.remove(controlSocket);
             closeQuietly(passiveSocket);
             closeQuietly(controlSocket);
             backend.onSessionClosed();
@@ -790,6 +857,12 @@ final class DfsFtpServer implements Closeable {
                 }
             }
             Log.i(TAG, "DFS FTP session closed (active=" + Math.max(0, count) + ")");
+        }
+
+        @Override
+        public void onServerStopped() {
+            activeSessions.set(0);
+            unbindDfs("FTP server stopped");
         }
 
         private void cancelPendingUnbindLocked() {

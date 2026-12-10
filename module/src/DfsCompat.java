@@ -1,5 +1,6 @@
 package local.tabs9.opluscompat;
 
+import android.app.Application;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -140,7 +141,20 @@ final class DfsCompat {
         } catch (ReflectiveOperationException error) {
             module.log(Log.WARN, TAG, "Could not install com.oplus.dfs Freecess keep-alive", error);
         }
-        DfsFtpServer.startIfNeeded();
+        try {
+            Method appOnCreate = Application.class.getDeclaredMethod("onCreate");
+            module.hook(appOnCreate).intercept(chain -> {
+                Object result = chain.proceed();
+                Object self = chain.getThisObject();
+                if (self instanceof Application) {
+                    DfsFtpServer.initPreferenceObserver((Application) self);
+                }
+                return result;
+            });
+        } catch (ReflectiveOperationException error) {
+            module.log(Log.WARN, TAG, "Could not hook Application.onCreate for DFS FTP preference", error);
+            DfsFtpServer.startIfNeeded();
+        }
     }
 
     private static void startFreecessKeepAlive(IInterface callback, Method getAppName) {

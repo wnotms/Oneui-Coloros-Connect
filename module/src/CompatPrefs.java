@@ -16,6 +16,7 @@ final class CompatPrefs {
     static final String KEY_PEER_APP_RELAY = "tabs9_peer_app_relay";
     static final String KEY_CAST_HIGH_RES = "tabs9_cast_high_res";
     static final String KEY_SHARE_IPV6 = "tabs9_share_ipv6";
+    static final String KEY_DFS_FTP_ENABLED = "tabs9_dfs_ftp_enabled";
     static final String KEY_P2P_GO_MAC = "tabs9_p2p_go_mac";
     static final String KEY_BT_MAC_PREFIX = "tabs9_bt_mac_";
 
@@ -97,5 +98,9 @@ final class CompatPrefs {
 
     static boolean isCastHighResEnabled(ContentResolver resolver) {
         return CompatSupport.getGlobalBoolean(resolver, KEY_CAST_HIGH_RES, true);
+    }
+
+    static boolean isDfsFtpEnabled(Context context) {
+        return CompatSupport.getGlobalBoolean(context, KEY_DFS_FTP_ENABLED, true);
     }
 }

@@ -358,6 +358,17 @@
       </div>
       <div class="row">
         <div class="row-info">
+          <label class="row-title" for="swDfsFtp">平板访问手机文件（本地 FTP）</label>
+          <div class="row-desc" id="dfsFtpHint">开启本机回环 FTP 桥接（127.0.0.1:2121），供三星「我的文件 → 网络存储」免改动浏览与管理手机文件；关闭后立即停止监听并释放跨端文件服务。</div>
+          <div class="row-desc" id="dfsFtpStatus" aria-live="polite"></div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="swDfsFtp" role="switch" aria-describedby="dfsFtpHint" checked disabled />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="row">
+        <div class="row-info">
           <div class="row-title">高清手机投屏（1080p）</div>
           <div class="row-desc">解锁原厂 1080p 短边高清投屏（像素量约为 720p 的 2.25 倍）；关闭后切回 720p，下次发起投屏生效。</div>
         </div>
@@ -439,10 +450,12 @@
       let livePollTimer = null;
       const switches = [
         { id: "swShareIpv6", key: "tabs9_share_ipv6" },
+        { id: "swDfsFtp", key: "tabs9_dfs_ftp_enabled" },
         { id: "swHighResCast", key: "tabs9_cast_high_res" },
         { id: "swRelayNotif", key: "tabs9_notify_app_relay" }
       ];
       let ipv6StatusTimer;
+      let dfsFtpStatusTimer;
 
       function exec(cmd) {
         return new Promise((resolve, reject) => {
@@ -572,10 +585,11 @@
           'ETH9=""; read -r ETH9 < /sys/class/net/eth9/flags 2>/dev/null; echo "ETH9=$ETH9"',
           'TR=""; read -r TR < /data/user/0/local.tabs9.opluscompat/files/transport_state 2>/dev/null; echo "TRANSPORT=$TR"',
           'if [ -s /dev/.tabs9_vdata_route/v6_active ]; then echo V6_ACTIVE=1; else echo V6_ACTIVE=0; fi',
+          'if grep -qE "0100007F:0849 [0-9A-F]+:0000 0A" /proc/net/tcp /proc/net/tcp6 2>/dev/null; then echo FTP_LISTEN=1; else echo FTP_LISTEN=0; fi',
           'if [ -s /dev/.tabs9_vdata_route/active ]; then read -r gw ifc _ < /dev/.tabs9_vdata_route/active; echo "P2P_GW=$gw $ifc"; else echo "P2P_GW="; fi',
           'if [ -s /dev/.tabs9_vdata_route/active ]; then echo "ROUTE250=$(ip -4 route show table 250 2>/dev/null | grep "^default" | head -n1)"; else echo "ROUTE250="; fi',
           'PREF=/data/user/0/local.tabs9.opluscompat/shared_prefs/appplatform_global.xml',
-          'if [ -f "$PREF" ]; then grep -E "tabs9_(notify_app_relay|cast_high_res|share_ipv6)" "$PREF" 2>/dev/null | while IFS= read -r l; do echo "PREF=$l"; done; fi',
+          'if [ -f "$PREF" ]; then grep -E "tabs9_(notify_app_relay|cast_high_res|share_ipv6|dfs_ftp_enabled)" "$PREF" 2>/dev/null | while IFS= read -r l; do echo "PREF=$l"; done; fi',
           'ps -A -o PID,NAME 2>/dev/null | grep -E "tabs9_p2p_bridge|com\\.heytap\\.accessory|com\\.oplus\\.(padconnect|linker|ndsf|account|dfs)" | while read -r p n; do echo "PROC=$n:$p"; done'
         ].join("; ");
         const res = await exec(script);
@@ -626,6 +640,10 @@
             $("ipv6Status").textContent = kv.V6_ACTIVE === "1" ? "当前已启用 IPv6 路由"
               : state.transport === "p2p" ? "当前 P2P 共享使用 IPv4"
               : state.transport === "bluetooth" ? "当前蓝牙共享使用 IPv4" : "当前未建立 P2P 共享";
+          } else if (s.id === "swDfsFtp") {
+            $("dfsFtpStatus").textContent = kv.FTP_LISTEN === "1"
+              ? (state.pidDfs ? "当前已监听 127.0.0.1:2121（跨端文件已就绪）" : "当前已监听 127.0.0.1:2121（按需待机，零功耗）")
+              : (s.saved ? "等待设备快连启动以监听 127.0.0.1:2121" : "当前已关闭（未监听 127.0.0.1:2121）");
           }
         });
         saveCache(state);
@@ -707,6 +725,25 @@
         }, 700);
       }
 
+      function updateDfsFtpStatus(s) {
+        clearTimeout(dfsFtpStatusTimer);
+        const revision = s.revision;
+        dfsFtpStatusTimer = setTimeout(async () => {
+          try {
+            const res = await exec('if grep -qE "0100007F:0849 [0-9A-F]+:0000 0A" /proc/net/tcp /proc/net/tcp6 2>/dev/null; then ' +
+              'if pidof com.oplus.dfs >/dev/null 2>&1; then echo active; else echo ready; fi; else echo stopped; fi');
+            if (revision !== s.revision || res.errno !== 0) return;
+            const st = res.stdout.trim();
+            $("dfsFtpStatus").textContent = st === "active"
+              ? "当前已监听 127.0.0.1:2121（跨端文件已就绪）"
+              : st === "ready" ? "当前已监听 127.0.0.1:2121（按需待机，零功耗）"
+              : (s.saved ? "等待设备快连启动以监听 127.0.0.1:2121" : "当前已关闭（未监听 127.0.0.1:2121）");
+          } catch (err) {
+            if (revision === s.revision) $("dfsFtpStatus").textContent = "FTP 状态暂时不可用";
+          }
+        }, 400);
+      }
+
       async function saveSwitch(s) {
         clearTimeout(s.timer);
         s.timer = 0;
@@ -738,6 +775,7 @@
           // Ignore dashboard reads started before the last write completed.
           ++s.revision;
           if (s.id === "swShareIpv6") updateIpv6Status(s);
+          else if (s.id === "swDfsFtp") updateDfsFtpStatus(s);
         }
       }
 
