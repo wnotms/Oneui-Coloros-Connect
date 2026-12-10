@@ -128,13 +128,20 @@ public final class CommShareTileService extends TileService {
         Log.i(TAG, "CommShareTileService clicked -> targetEnable=" + targetEnable);
     }
 
-    private void requestBridgeStateSync() {
+    static void sendBridgeSyncRequest(Context context) {
+        if (context == null) return;
         try {
-            Intent sync = new Intent(ACTION_VCOMM_SYNC_REQ).setPackage(PKG_PADCONNECT);
-            sendBroadcast(sync, PERM_CONNECTIVITY);
+            Intent sync = new Intent(ACTION_VCOMM_SYNC_REQ)
+                    .setPackage(PKG_PADCONNECT)
+                    .addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
+            context.sendBroadcast(sync, PERM_CONNECTIVITY);
         } catch (Throwable error) {
             Log.w(TAG, "Could not request VirtualCommBridge state sync", error);
         }
+    }
+
+    private void requestBridgeStateSync() {
+        sendBridgeSyncRequest(this);
     }
 
     private void refreshTile() {

@@ -1,19 +1,28 @@
 package local.tabs9.opluscompat;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Queue;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Executable formal state-space proofs & property-based tests covering every Java bug
@@ -35,6 +44,7 @@ public final class PropertyTests {
         propHookLookup();
         propDfsPeerHansKeepAlive();
         propBleScanPowerOptimizer();
+        propDfsFtpBridge();
         System.out.println("ALL JAVA PROOFS & PROPERTY TESTS PASSED.");
     }
 
@@ -91,7 +101,7 @@ public final class PropertyTests {
             }
         }
         assert visited.size() == 9; // 3 idle states (applied in {null,A,B}) + 6 awaiting states (sent != applied)
-        System.out.println("PROVED [1/8]: GatewayCommands FSM exhaustive BFS (" + visited.size()
+        System.out.println("PROVED [1/9]: GatewayCommands FSM exhaustive BFS (" + visited.size()
                 + " reachable states, " + transitions + " transitions, value-equality dedup)");
     }
 
@@ -181,7 +191,18 @@ public final class PropertyTests {
                 MiniProtobuf.formatRemoteConfigStatus(fuzz);
             } catch (IllegalArgumentException expected) {}
         }
-        System.out.println("PASSED [2/8]: MiniProtobuf properties (5,000 round-trip/merge + 2,000 fuzz + boundary proofs)");
+        // RemoteConfigStatus parser & P2P availability matrix (hotspot ap=true blocks P2P; ap=false enables it)
+        byte[] apOnCfg = CompatSupport.decodeHex("0800100118012000280130013801400148015000");
+        MiniProtobuf.RemoteConfigStatus sApOn = MiniProtobuf.parseRemoteConfigStatus(apOnCfg);
+        assert !sApOn.airplaneEnabled && sApOn.wifiEnabled && sApOn.wifiApEnabled && sApOn.d2dSupported;
+        assert !sApOn.isP2pAvailable() : "Hotspot ON must mark master P2P unavailable";
+
+        byte[] apOffCfg = CompatSupport.decodeHex("0800100118002000280130013801400148015000");
+        MiniProtobuf.RemoteConfigStatus sApOff = MiniProtobuf.parseRemoteConfigStatus(apOffCfg);
+        assert !sApOff.wifiApEnabled && sApOff.wifiEnabled && sApOff.d2dSupported;
+        assert sApOff.isP2pAvailable() : "Hotspot OFF + Wi-Fi ON + D2D must mark master P2P available";
+
+        System.out.println("PASSED [2/9]: MiniProtobuf properties (5,000 round-trip/merge + 2,000 fuzz + boundary proofs)");
     }
 
     private static void propVirtualCommProtocol() {
@@ -240,7 +261,7 @@ public final class PropertyTests {
             assert cap != null && cap.callShared == c && cap.smsShared == s && cap.dataShared == d
                     && cap.screenOn == sc && cap.forbidFlag == forbid;
         }
-        System.out.println("PASSED [3/8]: VirtualCommProtocol properties (5,000 DMTP/DC/Capability round-trips + >65535 guard)");
+        System.out.println("PASSED [3/9]: VirtualCommProtocol properties (5,000 DMTP/DC/Capability round-trips + >65535 guard)");
     }
 
     private static void propCompatSupportAndPrefs() {
@@ -300,7 +321,7 @@ public final class PropertyTests {
             assert CompatSupport.isValidMac(ms);
             assert Arrays.equals(mac, CompatSupport.parseMacBytes(ms));
         }
-        System.out.println("PASSED [4/8]: CompatSupport & CompatPrefs properties (Java-C parity, 2,000 hex/MAC round-trips)");
+        System.out.println("PASSED [4/9]: CompatSupport & CompatPrefs properties (Java-C parity, 2,000 hex/MAC round-trips)");
     }
 
     private static void propBtTapFramingResync() throws IOException {
@@ -343,7 +364,7 @@ public final class PropertyTests {
             assert received.size() == 1 : "Lost frame after noise on iteration " + t;
             assert Arrays.equals(received.get(0), ip);
         }
-        System.out.println("PASSED [5/8]: BtTapBridge stream resync property (500 adversarial 't','t',':' noise streams)");
+        System.out.println("PASSED [5/9]: BtTapBridge stream resync property (500 adversarial 't','t',':' noise streams)");
     }
 
     interface SampleIface {}
@@ -378,7 +399,7 @@ public final class PropertyTests {
         assert "ok".equals(f.get(new SampleTarget()));
         Field ifaceF = HookLookup.findDeclaredField(SampleTarget.class, "ifaceField", SampleIface.class, false);
         assert ifaceF.get(new SampleTarget()) instanceof SampleImpl;
-        System.out.println("PASSED [6/8]: HookLookup exact, fallback, ambiguity-rejection & field-access properties");
+        System.out.println("PASSED [6/9]: HookLookup exact, fallback, ambiguity-rejection & field-access properties");
     }
 
     private static void propDfsPeerHansKeepAlive() {
@@ -433,7 +454,7 @@ public final class PropertyTests {
         assert wakesSent > 50 : "Expected keep-alive wakes during idle stretches";
         assert DfsCompat.FREECESS_KEEPALIVE_INTERVAL_MS >= 1000L
                 && DfsCompat.FREECESS_KEEPALIVE_INTERVAL_MS < 5000L;
-        System.out.println("PASSED [7/8]: DfsCompat peer HANS SyncBinder keep-alive invariants ("
+        System.out.println("PASSED [7/9]: DfsCompat peer HANS SyncBinder keep-alive invariants ("
                 + wakesSent + " wakes verified across 1000 simulated events)");
     }
 
@@ -498,8 +519,230 @@ public final class PropertyTests {
             }
         }
         assert checked == 40;
-        System.out.println("PROVED [8/8]: BleScanThrottleGuard adaptive power policy exhaustive matrix ("
+        System.out.println("PROVED [8/9]: BleScanThrottleGuard adaptive power policy exhaustive matrix ("
                 + checked + " states, off=" + String.format("%.2f%%", offDuty * 100.0)
                 + ", idle=" + String.format("%.2f%%", idleDuty * 100.0) + ", connected=0.00%)");
+    }
+
+    private static void propDfsFtpBridge() throws Exception {
+        // 1. Path canonicalization, traversal containment & option stripping
+        assert "/".equals(DfsFtpBridgeProtocol.normalizeFtpPath("/", ""));
+        assert "/".equals(DfsFtpBridgeProtocol.normalizeFtpPath("/", "/../../../"));
+        assert "/DCIM/Camera".equals(DfsFtpBridgeProtocol.normalizeFtpPath("/DCIM", "./Camera//"));
+        assert "/DCIM".equals(DfsFtpBridgeProtocol.normalizeFtpPath("/DCIM/Camera", ".."));
+        assert "/Download/a.txt".equals(DfsFtpBridgeProtocol.normalizeFtpPath("/DCIM", "\\Download\\sub\\..\\a.txt"));
+        assert DfsFtpBridgeProtocol.normalizeFtpPath("/", "bad\r\nname") == null;
+        assert DfsFtpBridgeProtocol.normalizeFtpPath("/", "bad\0name") == null;
+        assert "/DCIM".equals(DfsFtpBridgeProtocol.stripListOptions("-la /DCIM"));
+        assert "".equals(DfsFtpBridgeProtocol.stripListOptions("-a"));
+        assert "/DEV123".equals(DfsFtpBridgeProtocol.toFusePath("DEV123", "/"));
+        assert "/DEV123/DCIM/1.jpg".equals(DfsFtpBridgeProtocol.toFusePath("DEV123", "/DCIM/1.jpg"));
+        assert DfsFtpBridgeProtocol.toFusePath("BAD/ID", "/") == null;
+        assert "".equals(DfsFtpBridgeProtocol.toMediaStoreRelativePath("/"));
+        assert "DCIM/".equals(DfsFtpBridgeProtocol.toMediaStoreRelativePath("/DCIM"));
+        assert "DCIM/Camera/".equals(DfsFtpBridgeProtocol.toMediaStoreRelativePath("/DCIM/Camera/"));
+
+        Random rng = new Random(SEED ^ 0xF79B1D6EL);
+        String[] tokens = {"..", ".", "DCIM", "Camera", "", "\u7167\u7247", "a b"};
+        for (int i = 0; i < 1000; i++) {
+            StringBuilder sb = new StringBuilder();
+            int n = 1 + rng.nextInt(12);
+            for (int j = 0; j < n; j++) {
+                if (j > 0 || rng.nextBoolean()) sb.append('/');
+                sb.append(tokens[rng.nextInt(tokens.length)]);
+            }
+            String norm = DfsFtpBridgeProtocol.normalizeFtpPath("/DCIM", sb.toString());
+            assert norm != null && norm.startsWith("/") : "Invalid norm: " + norm;
+            assert !norm.contains("/../") && !norm.endsWith("/..") && !norm.contains("//");
+            assert norm.equals("/") || !norm.endsWith("/");
+        }
+
+        // 2. Wire formatters
+        DfsFtpBridgeProtocol.DfsEntry sample = new DfsFtpBridgeProtocol.DfsEntry("photo.jpg", false, 4096, 1700000000L);
+        String mlsd = DfsFtpBridgeProtocol.formatMlsdLine(sample);
+        assert mlsd.equals("type=file;size=4096;modify=20231114221320; photo.jpg\r\n") : mlsd;
+        assert "227 Entering Passive Mode (127,0,0,1,8,73)".equals(DfsFtpBridgeProtocol.formatPasvReply(2121));
+        assert "229 Entering Extended Passive Mode (|||2121|)".equals(DfsFtpBridgeProtocol.formatEpsvReply(2121));
+
+        // 3. End-to-end TCP loopback integration test against an in-memory backend
+        final Set<String> dirs = new HashSet<>(Arrays.asList("/", "/DCIM", "/\u7167\u7247"));
+        final Map<String, byte[]> files = new HashMap<>();
+        byte[] bigPayload = new byte[196_608]; // 192 KB > 128 KB buffer to exercise multi-chunk streaming
+        rng.nextBytes(bigPayload);
+        files.put("/DCIM/clip.bin", bigPayload);
+        final AtomicInteger opened = new AtomicInteger();
+        final AtomicInteger closed = new AtomicInteger();
+
+        DfsFtpServer.FtpBackend mockBackend = new DfsFtpServer.FtpBackend() {
+            @Override public void onSessionOpened() { opened.incrementAndGet(); }
+            @Override public void onSessionClosed() { closed.incrementAndGet(); }
+            @Override public int ensureConnected(int timeoutMs) { return DfsFtpBridgeProtocol.STATUS_OK; }
+            @Override public List<DfsFtpBridgeProtocol.DfsEntry> listDir(String p) {
+                if (!dirs.contains(p)) return null;
+                List<DfsFtpBridgeProtocol.DfsEntry> out = new ArrayList<>();
+                for (String d : dirs) {
+                    if (!"/".equals(d) && p.equals(DfsFtpBridgeProtocol.parentPath(d))) {
+                        out.add(new DfsFtpBridgeProtocol.DfsEntry(DfsFtpBridgeProtocol.baseName(d), true, 0L, 1700000000L));
+                    }
+                }
+                for (Map.Entry<String, byte[]> e : files.entrySet()) {
+                    if (p.equals(DfsFtpBridgeProtocol.parentPath(e.getKey()))) {
+                        out.add(new DfsFtpBridgeProtocol.DfsEntry(
+                                DfsFtpBridgeProtocol.baseName(e.getKey()), false, e.getValue().length, 1700000000L));
+                    }
+                }
+                return out;
+            }
+            @Override public DfsFtpBridgeProtocol.DfsEntry stat(String p) {
+                if (dirs.contains(p)) return new DfsFtpBridgeProtocol.DfsEntry(DfsFtpBridgeProtocol.baseName(p), true, 0L, 1700000000L);
+                byte[] data = files.get(p);
+                return data != null ? new DfsFtpBridgeProtocol.DfsEntry(DfsFtpBridgeProtocol.baseName(p), false, data.length, 1700000000L) : null;
+            }
+            @Override public InputStream openRead(String p, long offset) {
+                byte[] data = files.get(p);
+                if (data == null) return null;
+                int off = (int) Math.min(data.length, Math.max(0L, offset));
+                return new ByteArrayInputStream(data, off, data.length - off);
+            }
+            @Override public int writeFile(String p, InputStream in) throws IOException {
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) >= 0) baos.write(buf, 0, n);
+                files.put(p, baos.toByteArray());
+                return DfsFtpBridgeProtocol.STATUS_OK;
+            }
+            @Override public int mkdir(String p) { dirs.add(p); return DfsFtpBridgeProtocol.STATUS_OK; }
+            @Override public int rmdir(String p) { return dirs.remove(p) ? DfsFtpBridgeProtocol.STATUS_OK : DfsFtpBridgeProtocol.STATUS_NOT_FOUND; }
+            @Override public int delete(String p) { return files.remove(p) != null ? DfsFtpBridgeProtocol.STATUS_OK : DfsFtpBridgeProtocol.STATUS_NOT_FOUND; }
+            @Override public int rename(String from, String to) {
+                byte[] data = files.remove(from);
+                if (data == null) return DfsFtpBridgeProtocol.STATUS_NOT_FOUND;
+                files.put(to, data);
+                return DfsFtpBridgeProtocol.STATUS_OK;
+            }
+        };
+
+        try (DfsFtpServer server = new DfsFtpServer(0, mockBackend)) {
+            int port = server.getLocalPort();
+            try (Socket ctrl = new Socket("127.0.0.1", port)) {
+                ctrl.setSoTimeout(5000);
+                BufferedReader in = new BufferedReader(new InputStreamReader(ctrl.getInputStream(), StandardCharsets.UTF_8));
+                OutputStream out = ctrl.getOutputStream();
+
+                assert in.readLine().startsWith("220 ");
+                out.write("USER anonymous\r\n".getBytes(StandardCharsets.UTF_8));
+                assert in.readLine().startsWith("331 ");
+                out.write("PASS \r\n".getBytes(StandardCharsets.UTF_8));
+                assert in.readLine().startsWith("230 ");
+                out.write("SYST\r\n".getBytes(StandardCharsets.UTF_8));
+                assert in.readLine().startsWith("215 ");
+                out.write("OPTS UTF8 ON\r\n".getBytes(StandardCharsets.UTF_8));
+                assert in.readLine().startsWith("200 ");
+                out.write("PWD\r\n".getBytes(StandardCharsets.UTF_8));
+                assert in.readLine().startsWith("257 \"/\"");
+
+                // MLSD / with UTF-8 Chinese directory
+                out.write("PASV\r\n".getBytes(StandardCharsets.UTF_8));
+                int dataPort = parsePasvPort(in.readLine());
+                out.write("MLSD /\r\n".getBytes(StandardCharsets.UTF_8));
+                assert in.readLine().startsWith("150 ");
+                String mlsdBody = new String(readAllData(dataPort), StandardCharsets.UTF_8);
+                assert in.readLine().startsWith("226 ");
+                assert mlsdBody.contains("type=dir;size=0;modify=20231114221320; DCIM\r\n") : mlsdBody;
+                assert mlsdBody.contains("type=dir;size=0;modify=20231114221320; \u7167\u7247\r\n") : mlsdBody;
+
+                // CWD + SIZE + full RETR
+                out.write("CWD /DCIM\r\n".getBytes(StandardCharsets.UTF_8));
+                assert in.readLine().startsWith("250 ");
+                out.write("SIZE clip.bin\r\n".getBytes(StandardCharsets.UTF_8));
+                assert ("213 " + bigPayload.length).equals(in.readLine());
+                out.write("PASV\r\n".getBytes(StandardCharsets.UTF_8));
+                dataPort = parsePasvPort(in.readLine());
+                out.write("RETR clip.bin\r\n".getBytes(StandardCharsets.UTF_8));
+                assert in.readLine().startsWith("150 ");
+                byte[] downloaded = readAllData(dataPort);
+                assert in.readLine().startsWith("226 ");
+                assert Arrays.equals(bigPayload, downloaded);
+
+                // REST 4096 + RETR resume
+                out.write("REST 4096\r\n".getBytes(StandardCharsets.UTF_8));
+                assert in.readLine().startsWith("350 ");
+                out.write("EPSV\r\n".getBytes(StandardCharsets.UTF_8));
+                dataPort = parseEpsvPort(in.readLine());
+                out.write("RETR clip.bin\r\n".getBytes(StandardCharsets.UTF_8));
+                assert in.readLine().startsWith("150 ");
+                byte[] resumed = readAllData(dataPort);
+                assert in.readLine().startsWith("226 ");
+                assert Arrays.equals(Arrays.copyOfRange(bigPayload, 4096, bigPayload.length), resumed);
+
+                // EPSV + STOR + RNFR/RNTO + DELE + MKD + RMD
+                byte[] upload = new byte[45_123];
+                rng.nextBytes(upload);
+                out.write("EPSV\r\n".getBytes(StandardCharsets.UTF_8));
+                dataPort = parseEpsvPort(in.readLine());
+                out.write("STOR up.bin\r\n".getBytes(StandardCharsets.UTF_8));
+                assert in.readLine().startsWith("150 ");
+                try (Socket ds = new Socket("127.0.0.1", dataPort)) {
+                    ds.getOutputStream().write(upload);
+                    ds.getOutputStream().flush();
+                }
+                assert in.readLine().startsWith("226 ");
+                assert Arrays.equals(upload, files.get("/DCIM/up.bin"));
+
+                out.write("RNFR up.bin\r\n".getBytes(StandardCharsets.UTF_8));
+                assert in.readLine().startsWith("350 ");
+                out.write("RNTO moved.bin\r\n".getBytes(StandardCharsets.UTF_8));
+                assert in.readLine().startsWith("250 ");
+                assert files.containsKey("/DCIM/moved.bin") && !files.containsKey("/DCIM/up.bin");
+
+                out.write("DELE moved.bin\r\n".getBytes(StandardCharsets.UTF_8));
+                assert in.readLine().startsWith("250 ");
+                assert !files.containsKey("/DCIM/moved.bin");
+
+                out.write("MKD /NewDir\r\n".getBytes(StandardCharsets.UTF_8));
+                assert in.readLine().startsWith("257 ");
+                assert dirs.contains("/NewDir");
+
+                out.write("RMD /NewDir\r\n".getBytes(StandardCharsets.UTF_8));
+                assert in.readLine().startsWith("250 ");
+                assert !dirs.contains("/NewDir");
+
+                out.write("QUIT\r\n".getBytes(StandardCharsets.UTF_8));
+                assert in.readLine().startsWith("221 ");
+            }
+            long deadline = System.currentTimeMillis() + 2000L;
+            while (closed.get() < 1 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10L);
+            }
+            assert opened.get() == 1 && closed.get() == 1 : "Session leak: " + opened + "/" + closed;
+        }
+        System.out.println("PASSED [9/9]: DfsFtpBridge protocol, 1,000 traversal paths & full loopback TCP FTP suite");
+    }
+
+    private static int parsePasvPort(String reply) {
+        assert reply != null && reply.startsWith("227 ") : reply;
+        int l = reply.indexOf('(');
+        int r = reply.indexOf(')', l);
+        String[] parts = reply.substring(l + 1, r).split(",");
+        return (Integer.parseInt(parts[4].trim()) << 8) | Integer.parseInt(parts[5].trim());
+    }
+
+    private static int parseEpsvPort(String reply) {
+        assert reply != null && reply.startsWith("229 ") : reply;
+        int s = reply.indexOf("|||") + 3;
+        int e = reply.indexOf('|', s);
+        return Integer.parseInt(reply.substring(s, e));
+    }
+
+    private static byte[] readAllData(int port) throws IOException {
+        try (Socket ds = new Socket("127.0.0.1", port);
+             InputStream in = ds.getInputStream()) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) >= 0) baos.write(buf, 0, n);
+            return baos.toByteArray();
+        }
     }
 }

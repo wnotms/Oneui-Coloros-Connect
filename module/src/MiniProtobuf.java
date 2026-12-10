@@ -110,8 +110,43 @@ final class MiniProtobuf {
         return out.toByteArray();
     }
 
-    /** Single-pass formatter for RemoteConfigStatus (8x fewer wire scans). */
-    static String formatRemoteConfigStatus(byte[] data) {
+    static final class RemoteConfigStatus {
+        final boolean airplaneEnabled;
+        final boolean wifiEnabled;
+        final boolean wifiApEnabled;
+        final boolean wifiConnected;
+        final boolean dataEnabled;
+        final boolean shareEnabled;
+        final boolean screenOn;
+        final boolean d2dSupported;
+
+        RemoteConfigStatus(boolean airplaneEnabled, boolean wifiEnabled, boolean wifiApEnabled,
+                           boolean wifiConnected, boolean dataEnabled, boolean shareEnabled,
+                           boolean screenOn, boolean d2dSupported) {
+            this.airplaneEnabled = airplaneEnabled;
+            this.wifiEnabled = wifiEnabled;
+            this.wifiApEnabled = wifiApEnabled;
+            this.wifiConnected = wifiConnected;
+            this.dataEnabled = dataEnabled;
+            this.shareEnabled = shareEnabled;
+            this.screenOn = screenOn;
+            this.d2dSupported = d2dSupported;
+        }
+
+        boolean isP2pAvailable() {
+            return !airplaneEnabled && wifiEnabled && !wifiApEnabled && d2dSupported;
+        }
+
+        @Override
+        public String toString() {
+            return "airplane=" + airplaneEnabled + " wifi=" + wifiEnabled + " ap=" + wifiApEnabled
+                    + " wifiConn=" + wifiConnected + " data=" + dataEnabled + " share=" + shareEnabled
+                    + " screenOn=" + screenOn + " d2d=" + d2dSupported;
+        }
+    }
+
+    /** Single-pass decoder for RemoteConfigStatus. */
+    static RemoteConfigStatus parseRemoteConfigStatus(byte[] data) {
         long f1 = 0, f2 = 0, f3 = 0, f4 = 0, f5 = 0, f6 = 0, f7 = 1, f8 = 0;
         if (data != null) {
             Reader in = new Reader(data);
@@ -127,9 +162,13 @@ final class MiniProtobuf {
                 }
             }
         }
-        return "airplane=" + (f1 != 0) + " wifi=" + (f2 != 0) + " ap=" + (f3 != 0)
-                + " wifiConn=" + (f4 != 0) + " data=" + (f5 != 0) + " share=" + (f6 != 0)
-                + " screenOn=" + (f7 != 0) + " d2d=" + (f8 != 0);
+        return new RemoteConfigStatus(
+                f1 != 0, f2 != 0, f3 != 0, f4 != 0, f5 != 0, f6 != 0, f7 != 0, f8 != 0);
+    }
+
+    /** Single-pass formatter for RemoteConfigStatus (8x fewer wire scans). */
+    static String formatRemoteConfigStatus(byte[] data) {
+        return parseRemoteConfigStatus(data).toString();
     }
 
     /** Single-pass decoder for MasterSlaveNetworkInfoUpdate (10x fewer wire scans). */

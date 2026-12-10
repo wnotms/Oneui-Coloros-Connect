@@ -157,12 +157,16 @@ def main():
                 javac_cp.append(stub_classes)
         run(javac, "-encoding", "UTF-8", "--release", "8", "-classpath",
             os.pathsep.join(map(str, javac_cp)), "-d", classes, *(module / "src").glob("*.java"))
+        classes_jar = stage / "classes.jar"
+        with ZipFile(classes_jar, "w", compression=ZIP_STORED) as jar:
+            for cls_file in sorted(classes.rglob("*.class")):
+                jar.write(cls_file, cls_file.relative_to(classes).as_posix())
         d8_cmd = [d8, "--min-api", "34", "--lib", android]
         if api_jar:
             d8_cmd.extend(["--classpath", api_jar])
         if stub_classes:
             d8_cmd.extend(["--classpath", stub_classes])
-        d8_cmd.extend(["--output", stage, *classes.rglob("*.class")])
+        d8_cmd.extend(["--output", stage, classes_jar])
         run(*d8_cmd)
         if args.compile_only:
             print(f"Compile-only verification passed ({len(list(classes.rglob('*.class')))} classes -> classes.dex)")

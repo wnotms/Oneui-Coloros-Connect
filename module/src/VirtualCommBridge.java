@@ -160,6 +160,11 @@ final class VirtualCommBridge implements PadConnectVcommSync.Host, P2pChannelCoo
     }
 
     @Override
+    public void refreshScreenState() {
+        worker.post(() -> p2pCoord.refreshScreenState(appContext));
+    }
+
+    @Override
     public boolean isP2pActive() {
         return p2pCoord.isP2pActive();
     }
@@ -566,12 +571,14 @@ final class VirtualCommBridge implements PadConnectVcommSync.Host, P2pChannelCoo
             uiSync.publishTileState();
         } else if (frame.msgId == -994) {
             applyPeerCapability(frame.payload);
+            if (shareNetEnabled) p2pCoord.refreshScreenState(appContext);
             byte[] cap = VirtualCommProtocol.encodeCapability(false, false, true, p2pCoord.isScreenOn(), 0);
             sendDmtpFrame((byte) 1, (byte) 1, (byte) 3, frame.serial, (short) -993, cap);
             uiSync.syncSimLoadState();
             uiSync.publishTileState();
         } else if (frame.msgId == -993) {
             applyPeerCapability(frame.payload);
+            if (shareNetEnabled) p2pCoord.refreshScreenState(appContext);
             uiSync.syncSimLoadState();
             uiSync.publishTileState();
         } else if (frame.msgId == -1001) {
@@ -710,8 +717,10 @@ final class VirtualCommBridge implements PadConnectVcommSync.Host, P2pChannelCoo
                 break;
             }
             case 52: {
-                Log.i(TAG, "Master RemoteConfigStatus: " + MiniProtobuf.formatRemoteConfigStatus(data));
+                MiniProtobuf.RemoteConfigStatus status = MiniProtobuf.parseRemoteConfigStatus(data);
+                Log.i(TAG, "Master RemoteConfigStatus: " + status);
                 sendDatashredResponse(topicId, connId, msgId, reqAdditional, buildSlaveConfigStatus());
+                p2pCoord.onMasterConfigStatus(status.isP2pAvailable());
                 break;
             }
             case 53: {
@@ -786,7 +795,9 @@ final class VirtualCommBridge implements PadConnectVcommSync.Host, P2pChannelCoo
 
     private void handleDatashredResponse(short msgId, short additional, byte[] data) {
         if (msgId == 52 && data.length > 0) {
-            Log.i(TAG, "MasterRsp RemoteConfigStatus: " + MiniProtobuf.formatRemoteConfigStatus(data));
+            MiniProtobuf.RemoteConfigStatus status = MiniProtobuf.parseRemoteConfigStatus(data);
+            Log.i(TAG, "MasterRsp RemoteConfigStatus: " + status);
+            p2pCoord.onMasterConfigStatus(status.isP2pAvailable());
         } else if (msgId == 1 && data.length > 0) {
             remoteDataVer = data[0];
             Log.i(TAG, "Master verCode rsp=" + remoteDataVer);

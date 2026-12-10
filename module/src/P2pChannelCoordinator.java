@@ -44,6 +44,7 @@ final class P2pChannelCoordinator {
     private static final long P2P_REQUEST_COOLDOWN_MS = 15000L;
     private static final long P2P_CHANNEL_RETRY_MS = 10000L;
     private static final long SCREEN_OFF_P2P_DOWNGRADE_MS = 60L * 1000L;
+    private static final long[] P2P_REQUEST_RETRY_DELAYS_MS = { 6000L, 12000L, 25000L };
 
     interface Host {
         Context getAppContext();
@@ -77,14 +78,18 @@ final class P2pChannelCoordinator {
     private volatile long p2pChannelRequestedElapsed;
     private volatile boolean screenOff;
     private volatile boolean p2pPausedForScreenOff;
+    private volatile boolean masterP2pAvailable = true;
 
     private String gatewayRequestId;
     private String requestedGateway;
     private String requestedGateway6;
     private String requestedInterface;
     private String requestedPeer;
+    private String pendingMasterGw;
+    private String pendingMasterGw6;
     private long bridgeRetryAfter;
     private int p2pNegotiationAttempts;
+    private int p2pRequestRetries;
 
     private final Runnable p2pMonitorTask = this::evaluateP2pState;
     private static final String ACTION_DOWNGRADE = "local.tabs9.opluscompat.action.SCREEN_OFF_DEADLINE";
@@ -130,12 +135,35 @@ final class P2pChannelCoordinator {
     void onSharingStarted() {
         requestGeneration++;
         bridgeRetryAfter = 0L;
+        p2pRequestRetries = 0;
         p2pPausedForScreenOff = false;
         p2pChannelRequested = false;
         activeP2pGw = null;
         activeP2pGw6 = null;
+        pendingMasterGw = null;
+        pendingMasterGw6 = null;
         startHighSpeedP2pFlow();
         if (screenOff) scheduleScreenOffDowngrade();
+    }
+
+    void onMasterConfigStatus(boolean p2pAvailable) {
+        updateScreenState(host.getAppContext());
+        boolean prev = masterP2pAvailable;
+        masterP2pAvailable = p2pAvailable;
+        if (!p2pAvailable) {
+            return;
+        }
+        if (!prev && isSharingActive() && !p2pPausedForScreenOff && !isP2pActive() && isWifiEnabled()) {
+            Log.i(TAG, "Master P2P became available (hotspot off / Wi-Fi on); upgrading to Wi-Fi P2P");
+            bridgeRetryAfter = 0L;
+            p2pRequestRetries = 0;
+            startHighSpeedP2pFlow();
+        }
+    }
+
+    void refreshScreenState(Context ctx) {
+        if (ctx == null) ctx = host.getAppContext();
+        if (ctx != null) updateScreenState(ctx);
     }
 
     boolean stopAndReleaseForUserOff() {
@@ -145,10 +173,13 @@ final class P2pChannelCoordinator {
         boolean hadP2p = p2pChannelRequested || activeP2pGw != null;
         p2pPausedForScreenOff = false;
         p2pNegotiationAttempts = 0;
+        p2pRequestRetries = 0;
         p2pChannelRequested = false;
         activeP2pGw = null;
         activeP2pGw6 = null;
         activeP2pIface = null;
+        pendingMasterGw = null;
+        pendingMasterGw6 = null;
         dispatchP2pGateway("", "", "");
         return hadP2p;
     }
@@ -156,13 +187,17 @@ final class P2pChannelCoordinator {
     void resetOnDisconnect() {
         bridgeRetryAfter = 0L;
         p2pNegotiationAttempts = 0;
+        p2pRequestRetries = 0;
         p2pPausedForScreenOff = false;
+        masterP2pAvailable = true;
         requestGeneration++;
         ownedPhone = null;
         p2pChannelRequested = false;
         activeP2pGw = null;
         activeP2pGw6 = null;
         activeP2pIface = null;
+        pendingMasterGw = null;
+        pendingMasterGw6 = null;
         worker.removeCallbacks(p2pMonitorTask);
         cancelScreenOffDowngrade();
         dispatchP2pGateway("", "", "");
@@ -177,8 +212,8 @@ final class P2pChannelCoordinator {
     }
 
     void onPadConnectP2pStateChanged(boolean p2pUp) {
-        if (!isSharingActive() || p2pPausedForScreenOff) return;
         worker.post(() -> {
+            if (screenOff) updateScreenState(host.getAppContext());
             if (!isSharingActive() || p2pPausedForScreenOff) return;
             p2pNegotiationAttempts = 0;
             scheduleP2pEvaluation(p2pUp ? 300L : 0L);
@@ -186,6 +221,7 @@ final class P2pChannelCoordinator {
     }
 
     void onSecondaryP2pTransportConnected() {
+        if (screenOff) updateScreenState(host.getAppContext());
         if (!isSharingActive() || p2pPausedForScreenOff) return;
         p2pNegotiationAttempts = 0;
         scheduleP2pEvaluation(300L);
@@ -196,25 +232,39 @@ final class P2pChannelCoordinator {
         if (CompatSupport.isValidP2pGateway(chlAddr)
                 && !p2pPausedForScreenOff
                 && SystemClock.elapsedRealtime() >= bridgeRetryAfter) {
+            String gw6 = CompatSupport.isValidP2pGateway6(chlAddrV6)
+                    ? CompatSupport.stripIpv6Zone(chlAddrV6) : "";
             String iface = activeP2pIface != null
                     ? activeP2pIface : CompatSupport.findActiveP2pIface(true);
             if (iface != null) {
-                String gw6 = CompatSupport.isValidP2pGateway6(chlAddrV6)
-                        ? CompatSupport.stripIpv6Zone(chlAddrV6) : "";
+                pendingMasterGw = null;
+                pendingMasterGw6 = null;
                 activeP2pGw = chlAddr;
                 activeP2pGw6 = gw6;
                 activeP2pIface = iface;
                 p2pNegotiationAttempts = 0;
+                p2pRequestRetries = 0;
                 worker.removeCallbacks(p2pMonitorTask);
                 syncSlaveIpv6IfPresent(iface, activeLocalP2pMac);
                 Log.i(TAG, "Master switched to HIGH-SPEED Wi-Fi P2P channel! gw="
                         + chlAddr + (gw6.isEmpty() ? "" : (" gw6=" + gw6)) + " iface=" + iface);
                 dispatchP2pGateway(chlAddr, iface, gw6);
+            } else {
+                pendingMasterGw = chlAddr;
+                pendingMasterGw6 = gw6;
+                Log.i(TAG, "Cached master P2P gw=" + chlAddr
+                        + " until local P2P interface finishes IPv4 assignment");
+                p2pNegotiationAttempts = 0;
+                scheduleP2pEvaluation(400L);
             }
-        } else if ("192.168.199.2".equals(chlAddr) && activeP2pGw != null) {
-            activeP2pGw = null;
-            activeP2pGw6 = null;
-            dispatchP2pGateway("", "", "");
+        } else if ("192.168.199.2".equals(chlAddr)) {
+            pendingMasterGw = null;
+            pendingMasterGw6 = null;
+            if (activeP2pGw != null) {
+                activeP2pGw = null;
+                activeP2pGw6 = null;
+                dispatchP2pGateway("", "", "");
+            }
         }
     }
 
@@ -231,9 +281,16 @@ final class P2pChannelCoordinator {
         long now = SystemClock.elapsedRealtime();
         if (iface != null) {
             activeP2pIface = iface;
+            if (activeP2pGw == null && pendingMasterGw != null && now >= bridgeRetryAfter) {
+                applyMasterP2pGateway(pendingMasterGw, pendingMasterGw6);
+                if (activeP2pGw != null) {
+                    return;
+                }
+            }
             if (p2pChannelRequested && activeP2pGw != null) {
                 // Steady state: rely purely on P2P/Wi-Fi/network callbacks (zero periodic polling).
                 p2pNegotiationAttempts = 0;
+                p2pRequestRetries = 0;
                 return;
             }
             if (now < bridgeRetryAfter) {
@@ -250,18 +307,25 @@ final class P2pChannelCoordinator {
         }
 
         handleP2pInterfaceLost();
-        if (!isWifiEnabled()) {
-            // Wi-Fi is off: wait passively for WIFI_STATE_CHANGED_ACTION (zero periodic polling).
+        if (!isWifiEnabled() || !masterP2pAvailable) {
+            // Wi-Fi off or peer hotspot active: wait passively for state-change events.
             p2pNegotiationAttempts = 0;
             return;
         }
-        if (now - lastP2pRequestElapsed > P2P_REQUEST_COOLDOWN_MS && p2pNegotiationAttempts == 0) {
+        if (now - lastP2pRequestElapsed >= P2P_REQUEST_COOLDOWN_MS && p2pNegotiationAttempts == 0) {
             lastP2pRequestElapsed = now;
             requestHighSpeedP2p();
         }
         if (p2pNegotiationAttempts < MAX_P2P_NEGOTIATION_CHECKS) {
             p2pNegotiationAttempts++;
             scheduleP2pEvaluation(P2P_NEGOTIATING_CHECK_MS);
+        } else if (p2pRequestRetries < P2P_REQUEST_RETRY_DELAYS_MS.length) {
+            long retryDelay = P2P_REQUEST_RETRY_DELAYS_MS[p2pRequestRetries++];
+            p2pNegotiationAttempts = 0;
+            lastP2pRequestElapsed = 0L;
+            Log.i(TAG, "Wi-Fi P2P not up yet; scheduling retry #" + p2pRequestRetries
+                    + " in " + retryDelay + "ms");
+            scheduleP2pEvaluation(retryDelay);
         }
     }
 
@@ -281,6 +345,8 @@ final class P2pChannelCoordinator {
         activeP2pIface = null;
         activeP2pGw = null;
         activeP2pGw6 = null;
+        pendingMasterGw = null;
+        pendingMasterGw6 = null;
         dispatchP2pGateway("", "", "");
         host.sendDataChannelControl(2, true, false);
     }
@@ -308,6 +374,7 @@ final class P2pChannelCoordinator {
     }
 
     private void updateScreenState(Context ctx) {
+        if (ctx == null) return;
         PowerManager pm = ctx.getSystemService(PowerManager.class);
         if (pm == null) return;
         boolean off = !pm.isInteractive();
@@ -319,13 +386,16 @@ final class P2pChannelCoordinator {
             if (isSharingActive()) scheduleScreenOffDowngrade();
         } else {
             cancelScreenOffDowngrade();
-            if (p2pPausedForScreenOff) {
-                p2pPausedForScreenOff = false;
+            boolean wasPaused = p2pPausedForScreenOff;
+            p2pPausedForScreenOff = false;
+            if (isSharingActive() && isWifiEnabled() && masterP2pAvailable
+                    && (wasPaused || !isP2pActive())) {
                 bridgeRetryAfter = 0L;
-                if (isSharingActive() && isWifiEnabled()) {
-                    Log.i(TAG, "Screen on; restoring high-speed Wi-Fi P2P channel");
-                    startHighSpeedP2pFlow();
-                }
+                p2pRequestRetries = 0;
+                Log.i(TAG, wasPaused
+                        ? "Screen on; restoring high-speed Wi-Fi P2P channel"
+                        : "Screen on while in BT mode; retrying high-speed Wi-Fi P2P channel");
+                startHighSpeedP2pFlow();
             }
         }
     }
@@ -355,16 +425,19 @@ final class P2pChannelCoordinator {
         p2pPausedForScreenOff = true;
         worker.removeCallbacks(p2pMonitorTask);
         p2pNegotiationAttempts = 0;
+        p2pRequestRetries = 0;
         p2pChannelRequested = false;
         activeP2pGw = null;
         activeP2pGw6 = null;
         activeP2pIface = null;
+        pendingMasterGw = null;
+        pendingMasterGw6 = null;
         dispatchP2pGateway("", "", "");
         host.sendDataChannelControl(1, false, false);
         host.sendDataChannelControl(2, true, false);
         releaseHighSpeedP2pIfOwned();
         host.publishTileState();
-        Log.i(TAG, "Screen off >3m; downgraded Communication Sharing from Wi-Fi P2P to BT power-saving mode");
+        Log.i(TAG, "Screen off >60s; downgraded Communication Sharing from Wi-Fi P2P to BT power-saving mode");
     }
 
     private void ensureBridgeFailedReceiver(Context ctx) {
@@ -556,7 +629,7 @@ final class P2pChannelCoordinator {
     private void startHighSpeedP2pFlow() {
         worker.removeCallbacks(p2pMonitorTask);
         p2pNegotiationAttempts = 0;
-        if (p2pPausedForScreenOff) return;
+        if (p2pPausedForScreenOff || !masterP2pAvailable) return;
         if (isWifiEnabled()) {
             lastP2pRequestElapsed = SystemClock.elapsedRealtime();
             requestHighSpeedP2p();
@@ -627,8 +700,11 @@ final class P2pChannelCoordinator {
                     Class<?> connTypeCls = Class.forName("com.oplus.pantaconnect.sdk.connection.ConnectionType", false, cl);
                     Object p2pEnum = Enum.valueOf((Class<Enum>) connTypeCls, "P2P");
                     if (types != null && types.contains(p2pEnum)) {
-                        Log.i(TAG, "requestHighSpeedP2p: P2P already connected");
-                        return;
+                        if (CompatSupport.findActiveP2pIface(true) != null) {
+                            Log.i(TAG, "requestHighSpeedP2p: P2P already connected");
+                            return;
+                        }
+                        Log.i(TAG, "requestHighSpeedP2p: P2P marked connected without local IPv4 iface; re-requesting");
                     }
                     Class<?> chTypeCls = Class.forName(
                             "com.oplus.pantaconnect.sdk.connectionservice.connection.ChannelType", false, cl);

@@ -4,8 +4,10 @@ import android.app.Service;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothSocket;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.database.ContentObserver;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
@@ -13,6 +15,7 @@ import android.os.Binder;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
@@ -136,6 +139,15 @@ public final class VirtualDataEthService extends Service {
     private static volatile boolean sRunning;
     private volatile boolean p2pHighSpeedActive;
     private volatile EthSession session;
+    private volatile long lastWakeNudgeElapsed;
+    private boolean screenWakeReceiverRegistered;
+    private final BroadcastReceiver screenWakeReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (session != null && !p2pHighSpeedActive) {
+                nudgePadConnectScreenWake(2000L, intent != null ? intent.getAction() : "screen");
+            }
+        }
+    };
     private P2pTarget pendingP2p;
     private boolean allowIpv6;
     private final ContentObserver ipv6Observer = new ContentObserver(new Handler(Looper.getMainLooper())) {
@@ -248,6 +260,7 @@ public final class VirtualDataEthService extends Service {
         }
         session = current;
         sRunning = true;
+        registerScreenWakeReceiver();
         publishTransportStateFile();
         current.ethThread = new Thread(() -> runEthSessionLoop(current), "TabS9-VData-Eth");
         current.btThread = new Thread(() -> runBluetoothLoop(current), "TabS9-VData-BT");
@@ -262,6 +275,7 @@ public final class VirtualDataEthService extends Service {
         pendingP2p = null;
         sRunning = false;
         p2pHighSpeedActive = false;
+        unregisterScreenWakeReceiver();
         publishTransportStateFile();
         if (previous == null) return;
         previous.ready = false;
@@ -387,6 +401,9 @@ public final class VirtualDataEthService extends Service {
                     if (session != current) break;
 
                     if (type == ETH_MSG_BT_PKT) {
+                        if (!p2pHighSpeedActive) {
+                            maybeNudgeOnInteractiveBtTraffic();
+                        }
                         if (len >= 20 && (packet[0] & 0xF0) == 0x40) {
                             PacketSink sink = current.btSink;
                             if (sink != null) {
@@ -727,6 +744,46 @@ public final class VirtualDataEthService extends Service {
         try {
             Os.close(fd);
         } catch (ErrnoException ignored) {}
+    }
+
+    private void registerScreenWakeReceiver() {
+        if (screenWakeReceiverRegistered) return;
+        try {
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            filter.addAction(Intent.ACTION_USER_PRESENT);
+            registerReceiver(screenWakeReceiver, filter, Context.RECEIVER_EXPORTED);
+            screenWakeReceiverRegistered = true;
+        } catch (Throwable error) {
+            Log.w(TAG, "Could not register screen-wake receiver", error);
+        }
+    }
+
+    private void unregisterScreenWakeReceiver() {
+        if (!screenWakeReceiverRegistered) return;
+        screenWakeReceiverRegistered = false;
+        try {
+            unregisterReceiver(screenWakeReceiver);
+        } catch (Throwable ignored) {}
+    }
+
+    private void maybeNudgeOnInteractiveBtTraffic() {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastWakeNudgeElapsed < 10000L) return;
+        try {
+            PowerManager pm = getSystemService(PowerManager.class);
+            if (pm != null && pm.isInteractive()) {
+                nudgePadConnectScreenWake(10000L, "bt-traffic");
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void nudgePadConnectScreenWake(long minIntervalMs, String reason) {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastWakeNudgeElapsed < minIntervalMs) return;
+        lastWakeNudgeElapsed = now;
+        Log.i(TAG, "Interactive while on BT channel (" + reason + "); waking PadConnect to restore Wi-Fi P2P");
+        CommShareTileService.sendBridgeSyncRequest(this);
     }
 
     private static void closeSocketQuietly(LocalSocket socket) {

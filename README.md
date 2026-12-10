@@ -14,9 +14,10 @@
   - 在平板端完整实现 `VirtualComm` 与 `VirtualData` 控制面，并结合原生 `IFF_TAP` 接入系统以太网框架，使系统与应用识别为真实默认网络，可与第三方 VPN 共存。
   - 优先使用 5 GHz Wi-Fi P2P 高速数据转发（事件驱动原生 C 网桥，零轮询低功耗），支持上游具备全局 IPv6 时的 `eth9` 双栈 NDP / NAT66 转发（无全局 IPv6 时自动回落纯 IPv4），无 P2P 时自动回落至蓝牙 L2 通道。
   - **息屏自动省电降级**：息屏满 60 秒且未在进行手机投屏或应用接力时，自动释放 Wi-Fi P2P 组并平滑回落至低功耗蓝牙通道保持通信共享不断连；亮屏后自动瞬间恢复 Wi-Fi P2P 高速通道。
-- **跨端文件管理（第一阶段：手机浏览 / 管理平板文件）**：
-  - 集成并适配原厂 `com.oplus.dfs`（`15.1.0`）服务端模式（`DfsCompat`），无需 ColorOS 系统级 `OplusStorageManager` / `OplusWifiManager` 或本地 `/mnt/dfs` FUSE 守护进程，即可由配对手机的文件管理直接浏览、读取与写入平板文件。
-  - 双端防冻结保活：平板端通过 `AccessoryFramework` 的屏幕感知 AIDL 同步 Binder 保活（亮屏零调用，息屏 1.5 秒心跳）避免三星 One UI 息屏 Freecess 冻结 `com.oplus.dfs`；针对未改动的 ColorOS 17 手机（拔电亮屏 12 秒触发 `OplusHansManager` 冻结导致手机文件管理 FUSE ANR 卡死），在 Wi-Fi P2P / LAN 数据通道空闲超过 2.5 秒时自动发送 1 字节唤醒帧触发手机端 `SyncBinder` 解冻（无协议副作用且会话关闭立即停止，零后台常驻功耗）。
+- **跨端文件管理（双向：手机浏览平板 + 平板 One UI「我的文件」反向浏览手机）**：
+  - **手机浏览 / 管理平板**：集成并适配原厂 `com.oplus.dfs`（`15.1.0`）服务端模式（`DfsCompat`），无需 ColorOS 系统级 `OplusStorageManager` / `OplusWifiManager` 或本地 `/mnt/dfs` FUSE 守护进程，即可由配对手机的文件管理直接浏览、读取与写入平板文件。
+  - **平板反向浏览 / 管理手机（本地回环 FTP 桥接）**：在 `com.heytap.accessory` 内运行仅监听本机回环的 RFC-959 / RFC-3659 / UTF-8 FTP 服务（`127.0.0.1:2121`，`DfsFtpServer` + `DfsBinderBridge`），通过 `ParcelFileDescriptor` 管道零拷贝对接 `com.oplus.dfs` 客户端与 Wi-Fi Direct 高速传输。在三星 One UI **「我的文件 → 网络存储 → 添加网络存储 → FTP 服务器」** 中添加 `127.0.0.1`、端口 `2121`（匿名或任意用户名密码），即可像本地盘一样反向浏览、预览、复制、上传、重命名和删除配对手机文件；空闲时按需解绑 `DfsService`（45 秒空闲自动回收），零待机功耗。
+  - **双端防冻结保活**：平板端通过 `AccessoryFramework` 的屏幕感知 AIDL 同步 Binder 保活（亮屏零调用，息屏 1.5 秒心跳）避免三星 One UI 息屏 Freecess 冻结 `com.oplus.dfs`；针对未改动的 ColorOS 17 手机（拔电亮屏 12 秒触发 `OplusHansManager` 冻结导致手机文件管理 FUSE ANR 卡死），在 Wi-Fi P2P / LAN 数据通道空闲超过 2.5 秒时自动发送 1 字节唤醒帧触发手机端 `SyncBinder` 解冻（无协议副作用且会话关闭立即停止，零后台常驻功耗）。
 - **应用接力、照片同步与文件接收**：支持将手机端应用接力转为 One UI 通知，文件接收完成后自动跳转系统文件管理。
 - **账号状态与后台稳定**：修复后台休眠或瞬时 IPC 异常导致的假登出与广播异常，适配 OPPO 账号在三星设备上的环境校验。
 - **桌面入口、快捷设置磁贴与离线 WebUI**：

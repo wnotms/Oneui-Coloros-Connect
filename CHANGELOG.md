@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### One UI「我的文件」Reverse Phone File Browsing (Loopback FTP Bridge)
+- **Local Loopback FTP-to-DFS Bridge (`DfsFtpBridgeProtocol`, `DfsFtpServer`, `DfsBinderBridge`, `DfsCompat`)**:
+  - Hosts a loopback-only (`127.0.0.1:2121`, ephemeral `127.0.0.1` passive data ports) RFC-959 + RFC-3659 + UTF-8 FTP server inside `com.heytap.accessory`, allowing Samsung One UI **My Files → Network Storage → FTP Server** to browse, preview, copy, upload, rename, and delete files on an unmodified ColorOS/OnePlus phone over OPPO's native DFS + Wi-Fi Direct transport.
+  - Adapts `com.oplus.dfs` client startup on One UI 7 (`i7.a.h` EnhancementService bypass, `r7.a.b` SoftAP bypass, virtual `FuseFS.mount()` state + `notifyMount()`, and wildcard auto-selection of the connected same-account phone in `IDfsServiceImpl.E1`).
+  - Merges `FILEOP/listSubDirs` (`a7.e`) subdirectories with `FILEOP/query2` (`MediaStore.Files`) file listings and streams reads (`512 KB` chunks via `w6.c.y` StreamTransfer) and writes (`256 KB` chunks via `w6.c.M`) over zero-copy `ParcelFileDescriptor` Binder pipes with full `REST` resume support.
+  - Zero standby drain: binds `DfsService` lazily on first FTP command and unbinds `45s` after the last FTP session closes so `com.oplus.dfs` and Wi-Fi P2P exit cleanly.
+  - Added `[9/9]` path-traversal, formatter, and real loopback TCP FTP integration tests in `tests/PropertyTests.java`, and bundled `classes.jar` in `build.py` to avoid Windows `d8.bat` command-line length limits.
+
+### Communication Sharing Wi-Fi P2P Auto-Recovery
+- **Hotspot-Off / Master Config Auto-Upgrade (`MiniProtobuf`, `VirtualCommBridge`, `P2pChannelCoordinator`)**: Decodes `Master RemoteConfigStatus` (`msgId=52`, `wifi`/`ap`/`d2d`) so turning off Personal Hotspot (`ap: true -> false`) or enabling Wi-Fi on the paired phone automatically upgrades an active Bluetooth-fallback Communication Sharing session to high-speed Wi-Fi P2P without toggling sharing.
+- **Bounded P2P Retry, Pending Gateway Cache & Samsung Freecess Screen-On Recovery (`P2pChannelCoordinator`, `VirtualDataEthService`, `PadConnectVcommSync`, `CommShareTileService`)**: Fixes the dead retry guard when an initial P2P negotiation fails transiently (e.g. `-29` / stale post-teardown `DisplayDevice`), adds bounded `{6s, 12s, 25s}` retry backoff while screen-on, caches early `MasterNetworkInfo` P2P gateways until local `p2p-wlan0-0` IPv4 finishes assigning, and wakes `com.oplus.padconnect` from Samsung `FreecessController` (`LEV`) freeze via an explicit `ACTION_VCOMM_SYNC_REQ` (`FLAG_RECEIVER_FOREGROUND`) on screen-on / interactive BT traffic so Communication Sharing immediately restores Wi-Fi P2P instead of staying stuck on Bluetooth after screen-off.
+
 ### ~10x Standby Power Optimization (Zero Feature Loss)
 - **Adaptive BLE Scan Power Optimizer (`BleScanThrottleGuard`)**: Hooked `AccessoryFramework` peer attach/detach (`af.a.i`, actions `114`/`115`) and screen-state broadcasts to dynamically optimize `com.heytap.accessory`'s BLE scans (~86% of prior standby drain) through the existing 4-starts/31.5s throttle guard:
   - Connected & idle: downgrades background scans to `SCAN_MODE_OPPORTUNISTIC` (`0%` extra radio duty cycle, eliminating continuous neighbor-device wakeups).

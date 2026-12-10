@@ -19,6 +19,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -139,6 +140,7 @@ final class DfsCompat {
         } catch (ReflectiveOperationException error) {
             module.log(Log.WARN, TAG, "Could not install com.oplus.dfs Freecess keep-alive", error);
         }
+        DfsFtpServer.startIfNeeded();
     }
 
     private static void startFreecessKeepAlive(IInterface callback, Method getAppName) {
@@ -286,7 +288,9 @@ final class DfsCompat {
         adaptWifiD2dCheck(module, loader);
         adaptForegroundServiceGuard(module, loader);
         adaptPeerHansKeepAlive(module, loader);
-        module.log(Log.INFO, TAG, "Installed com.oplus.dfs Phase 1 server-mode adapter");
+        adaptClientServiceInit(module, loader);
+        DfsBinderBridge.install(module, loader);
+        module.log(Log.INFO, TAG, "Installed com.oplus.dfs bidirectional adapter (server + loopback FTP client)");
     }
 
     /**
@@ -328,9 +332,24 @@ final class DfsCompat {
     private void adaptFuseMountStub(LinkerCompat module, ClassLoader loader)
             throws ReflectiveOperationException {
         Class<?> fuseFs = Class.forName("com.oplus.dfs.fuseFs.FuseFS", false, loader);
+        Field isMountField = fuseFs.getDeclaredField("mIsMount");
+        isMountField.setAccessible(true);
+        Method notifyMount = fuseFs.getDeclaredMethod("notifyMount");
+        notifyMount.setAccessible(true);
         Method mount = fuseFs.getDeclaredMethod("mount");
         module.hook(mount).intercept(chain -> {
-            Log.i(TAG, "DFS Phase 1: skipping local /mnt/dfs FUSE mount (server-only mode)");
+            Object self = chain.getThisObject();
+            if (self != null) {
+                try {
+                    if (!isMountField.getBoolean(self)) {
+                        isMountField.setBoolean(self, true);
+                        notifyMount.invoke(self);
+                    }
+                } catch (Throwable error) {
+                    Log.w(TAG, "DFS virtual mount state update failed", error);
+                }
+            }
+            Log.i(TAG, "DFS: virtual mount ready (skipping /mnt/dfs FUSE daemon)");
             return null;
         });
 
@@ -459,6 +478,118 @@ final class DfsCompat {
         }
     }
 
+    /**
+     * Enables com.oplus.dfs client-mode initialization on One UI 7 when DfsFtpServer binds
+     * DfsService on demand:
+     * 1. i7.a.h(Context) -> true (bypass ColorOS EnhancementService toggle check in DfsService.onCreate)
+     * 2. r7.a.b() -> false (bypass ColorOS SoftAP reflection on Wi-Fi-only Tab S9)
+     * 3. IDfsServiceImpl.E1(deviceType, "*", list) -> auto-select the first CONNECTED + SAME_ACCOUNT
+     *    peer device (preferring PHONE) so DfsBinderBridge does not hardcode a phone name.
+     */
+    private void adaptClientServiceInit(LinkerCompat module, ClassLoader loader) {
+        try {
+            Class<?> globalMgr = Class.forName("i7.a", false, loader);
+            Method enhancementCheck = globalMgr.getDeclaredMethod("h", Context.class);
+            module.hook(enhancementCheck).intercept(chain -> true);
+        } catch (ReflectiveOperationException error) {
+            Log.w(TAG, "Could not hook GlobalManager.h(Context) EnhancementService check", error);
+        }
+        try {
+            Class<?> wifiUtil = Class.forName("r7.a", false, loader);
+            Method softApCheck = wifiUtil.getDeclaredMethod("b");
+            module.hook(softApCheck).intercept(chain -> false);
+        } catch (ReflectiveOperationException error) {
+            Log.w(TAG, "Could not hook r7.a.b() SoftAP check", error);
+        }
+        try {
+            Class<?> idfsImpl = Class.forName("com.oplus.dfs.service.IDfsServiceImpl", false, loader);
+            Class<?> globalMgrCls = Class.forName("i7.a", false, loader);
+            Method globalMgrGet = globalMgrCls.getDeclaredMethod("i");
+            Field globalMgrDeviceField = globalMgrCls.getDeclaredField("l");
+            globalMgrDeviceField.setAccessible(true);
+            Method globalMgrSetFound = globalMgrCls.getDeclaredMethod("Q", boolean.class);
+            Method globalMgrPost = globalMgrCls.getDeclaredMethod("d", Runnable.class);
+            Class<?> connectRunnableCls = Class.forName("com.oplus.dfs.service.IDfsServiceImpl$c", false, loader);
+            Constructor<?> connectRunnableCtor = connectRunnableCls.getDeclaredConstructor(idfsImpl);
+            connectRunnableCtor.setAccessible(true);
+            Method matchDevice = idfsImpl.getDeclaredMethod("E1", int.class, String.class, List.class);
+            module.hook(matchDevice).intercept(chain -> {
+                String requestedName = (String) chain.getArg(1);
+                Object rawList = chain.getArg(2);
+                if (!DfsFtpBridgeProtocol.AUTO_DEVICE_WILDCARD.equals(requestedName)
+                        || !(rawList instanceof List<?>)) {
+                    return chain.proceed();
+                }
+                List<?> devices = (List<?>) rawList;
+                Object chosen = selectAutoConnectPeer(devices);
+                if (chosen == null) {
+                    return chain.proceed();
+                }
+                try {
+                    Enum<?> typeEnum = (Enum<?>) chosen.getClass().getMethod("getDeviceType").invoke(chosen);
+                    String name = (String) chosen.getClass().getMethod("getDisplayName").invoke(chosen);
+                    Object acctState = chosen.getClass().getMethod("getAccountState").invoke(chosen);
+                    boolean sameAcct = (acctState instanceof Enum<?>)
+                            && "SAME_ACCOUNT".equals(((Enum<?>) acctState).name());
+                    int ordinal = typeEnum != null ? typeEnum.ordinal() : (Integer) chain.getArg(0);
+                    Log.i(TAG, "DFS FTP bridge: auto-selected connected peer type=" + ordinal
+                            + " name=" + name + " sameAcct=" + sameAcct);
+                    if (sameAcct) {
+                        return chain.proceed(new Object[] { ordinal, name != null ? name : "", devices });
+                    }
+                    // AccessoryFramework can transiently report DIFFERENT_ACCOUNT for a paired
+                    // same-account phone after restart; mirror IDfsServiceImpl.E1 match path directly.
+                    Object gm = globalMgrGet.invoke(null);
+                    globalMgrDeviceField.set(gm, chosen);
+                    globalMgrSetFound.invoke(gm, Boolean.TRUE);
+                    Runnable connectTask = (Runnable) connectRunnableCtor.newInstance(chain.getThisObject());
+                    globalMgrPost.invoke(gm, connectTask);
+                    return null;
+                } catch (Throwable error) {
+                    Log.w(TAG, "DFS FTP bridge: failed reading selected DisplayDevice", error);
+                    return chain.proceed();
+                }
+            });
+        } catch (ReflectiveOperationException error) {
+            Log.w(TAG, "Could not hook IDfsServiceImpl.E1 auto-device selector", error);
+        }
+    }
+
+    private static Object selectAutoConnectPeer(List<?> devices) {
+        Object sameAcctOther = null;
+        Object anyConnectedPhone = null;
+        Object anyConnectedOther = null;
+        for (Object dev : devices) {
+            if (dev == null) continue;
+            try {
+                Object devState = dev.getClass().getMethod("getDeviceState").invoke(dev);
+                if (!(devState instanceof Enum<?>) || !"CONNECTED".equals(((Enum<?>) devState).name())) {
+                    continue;
+                }
+                Object acctState = dev.getClass().getMethod("getAccountState").invoke(dev);
+                boolean sameAcct = (acctState instanceof Enum<?>)
+                        && "SAME_ACCOUNT".equals(((Enum<?>) acctState).name());
+                Object devType = dev.getClass().getMethod("getDeviceType").invoke(dev);
+                boolean isPhone = (devType instanceof Enum<?>)
+                        && ((Enum<?>) devType).name().contains("PHONE");
+                if (sameAcct && isPhone) {
+                    return dev;
+                }
+                if (isPhone && anyConnectedPhone == null) {
+                    anyConnectedPhone = dev;
+                } else if (sameAcct && sameAcctOther == null) {
+                    sameAcctOther = dev;
+                } else if (anyConnectedOther == null) {
+                    anyConnectedOther = dev;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (anyConnectedPhone != null) return anyConnectedPhone;
+        if (sameAcctOther != null) return sameAcctOther;
+        return anyConnectedOther;
+    }
+
     private void adaptForegroundServiceGuard(LinkerCompat module, ClassLoader loader) {
         try {
             Class<?> notifHelper = Class.forName("o7.a", false, loader);
@@ -482,7 +613,7 @@ final class DfsCompat {
      * phone's File Manager is actively browsing or streaming tablet files.
      *
      * Because /dev/fuse and StreamTransfer POSIX pipes do not cross Binder, HANS never wakes the
-     * phone's com.oplus.dfs once frozen — causing 5s StreamReceiver pipe timeouts (errorCode 15)
+     * phone's com.oplus.dfs once frozen -- causing 5s StreamReceiver pipe timeouts (errorCode 15)
      * and __fuse_simple_request ANRs. Sending a 1-byte frame over the active P2P channel-120
      * transport whenever it has been idle for >= 1.5s causes the phone's unfrozen
      * com.heytap.accessory to deliver a synchronous IServiceChannelCallback Binder call that

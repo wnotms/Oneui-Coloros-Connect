@@ -31,6 +31,7 @@ final class PadConnectVcommSync {
         boolean isP2pActive();
         void onUserToggleShareNetwork(boolean enabled, boolean fromForegroundUi);
         void triggerConnectSoon(long delayMs);
+        void refreshScreenState();
     }
 
     private final Host host;
@@ -107,6 +108,7 @@ final class PadConnectVcommSync {
                     if (intent == null) return;
                     String action = intent.getAction();
                     if (CommShareTileService.ACTION_VCOMM_SYNC_REQ.equals(action)) {
+                        host.refreshScreenState();
                         publishTileState();
                         return;
                     }
