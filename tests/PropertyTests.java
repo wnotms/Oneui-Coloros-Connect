@@ -717,7 +717,34 @@ public final class PropertyTests {
             }
             assert opened.get() == 1 && closed.get() == 1 : "Session leak: " + opened + "/" + closed;
         }
-        System.out.println("PASSED [9/9]: DfsFtpBridge protocol, 1,000 traversal paths & full loopback TCP FTP suite");
+
+        // MetadataCache invariants: dir listing populates child entries, TTL expiry works,
+        // mutations invalidate target + parent + subtree, and bounded eviction holds.
+        DfsFtpServer.MetadataCache cache = new DfsFtpServer.MetadataCache(3_000L, 30_000L, 4, 5);
+        List<DfsFtpBridgeProtocol.DfsEntry> pics = Arrays.asList(
+                new DfsFtpBridgeProtocol.DfsEntry("a.jpg", false, 1234L, 1700000001L),
+                new DfsFtpBridgeProtocol.DfsEntry("sub", true, 0L, 1700000002L));
+        cache.putDir("/Pictures", pics, 1_000L);
+        assert cache.getDir("/Pictures", 3_500L) != null && cache.getDir("/Pictures", 3_500L).size() == 2;
+        assert cache.getDir("/Pictures", 4_000L) == null; // dir TTL expired at 1000 + 3000
+        assert cache.getEntry("/Pictures/a.jpg", 20_000L) != null
+                && cache.getEntry("/Pictures/a.jpg", 20_000L).size == 1234L;
+        assert cache.getEntry("/Pictures/a.jpg", 31_000L) == null; // entry TTL expired at 1000 + 30000
+        cache.putDir("/Pictures", pics, 50_000L);
+        cache.putEntry("/Pictures/sub/nested.png",
+                new DfsFtpBridgeProtocol.DfsEntry("nested.png", false, 99L, 1L), 50_000L);
+        cache.invalidatePathAndParent("/Pictures/sub");
+        assert cache.getDir("/Pictures", 50_100L) == null; // parent dir invalidated
+        assert cache.getEntry("/Pictures/sub", 50_100L) == null;
+        assert cache.getEntry("/Pictures/sub/nested.png", 50_100L) == null; // subtree invalidated
+        for (int i = 0; i < 20; i++) {
+            cache.putEntry("/f" + i, new DfsFtpBridgeProtocol.DfsEntry("f" + i, false, i, 1L), 60_000L);
+        }
+        assert cache.entryCount() <= 5 : "Cache exceeded bound: " + cache.entryCount();
+        cache.clear();
+        assert cache.entryCount() == 0;
+
+        System.out.println("PASSED [9/9]: DfsFtpBridge protocol, 1,000 traversal paths, MetadataCache & full loopback TCP FTP suite");
     }
 
     private static int parsePasvPort(String reply) {

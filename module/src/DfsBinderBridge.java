@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -36,17 +37,48 @@ import org.json.JSONObject;
  */
 final class DfsBinderBridge {
     private static final String TAG = "TabS9Oplus";
-    private static final int READ_CHUNK_SIZE = 524_288;   // 512 KB high-speed P2P StreamTransfer reads
+    private static final int READ_CHUNK_SIZE = 1_048_576; // 1 MB P2P StreamTransfer reads
     private static final int WRITE_CHUNK_SIZE = 262_144;  // 256 KB write chunks
     private static final int CODE_MATCH_FILES = 1;        // MediaStore.Files.getContentUri("external")
     private static final int MTP_FORMAT_ASSOCIATION = 12289; // 0x3001 directory row in MediaStore.Files
     private static final int MSG_KEEP_ALIVE_ACTIVITY = 7;
+    private static final long ACTIVITY_THROTTLE_MS = 3_000L;
+    private static final long STAT_CACHE_TTL_MS = 30_000L;
+    private static final int MAX_STAT_CACHE_SIZE = 8_192;
 
     private static final ExecutorService READ_STREAM_POOL = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "TabS9DfsReadPipe");
         t.setDaemon(true);
         return t;
     });
+
+    private static final class CachedMeta {
+        final String deviceId;
+        final boolean isDir;
+        final long size;
+        final long mtimeSec;
+        final long expiresAtMs;
+
+        CachedMeta(String deviceId, boolean isDir, long size, long mtimeSec, long expiresAtMs) {
+            this.deviceId = deviceId;
+            this.isDir = isDir;
+            this.size = size;
+            this.mtimeSec = mtimeSec;
+            this.expiresAtMs = expiresAtMs;
+        }
+    }
+
+    private static final class ReadChunk {
+        final byte[] buf;
+        final int length;
+        final Throwable error;
+
+        ReadChunk(byte[] buf, int length, Throwable error) {
+            this.buf = buf;
+            this.length = length;
+            this.error = error;
+        }
+    }
 
     private final Method fuseGetInstance;
     private final Method fuseGetRemoteDeviceId;
@@ -84,6 +116,14 @@ final class DfsBinderBridge {
     private final Field idfsLoadedDirsField;
 
     private final Object connectLock = new Object();
+    private volatile long lastActivityTouchMs;
+    private final LinkedHashMap<String, CachedMeta> metaCache =
+            new LinkedHashMap<String, CachedMeta>(128, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, CachedMeta> eldest) {
+                    return size() > MAX_STAT_CACHE_SIZE;
+                }
+            };
 
     private DfsBinderBridge(ClassLoader loader) throws ReflectiveOperationException {
         Class<?> fuseCls = Class.forName("com.oplus.dfs.fuseFs.FuseFS", false, loader);
@@ -163,12 +203,50 @@ final class DfsBinderBridge {
     }
 
     private void touchDfsActivity() {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastActivityTouchMs < ACTIVITY_THROTTLE_MS) {
+            return;
+        }
+        lastActivityTouchMs = now;
         try {
             Object sm = stateMachineGet.invoke(null);
             if (sm != null) {
                 stateMachineSend.invoke(sm, MSG_KEEP_ALIVE_ACTIVITY);
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    private CachedMeta getCachedMeta(String deviceId, String normPath) {
+        long now = SystemClock.elapsedRealtime();
+        synchronized (metaCache) {
+            CachedMeta cached = metaCache.get(normPath);
+            if (cached == null) {
+                return null;
+            }
+            if (now >= cached.expiresAtMs || !deviceId.equals(cached.deviceId)) {
+                metaCache.remove(normPath);
+                return null;
+            }
+            return cached;
+        }
+    }
+
+    private void putCachedMeta(String deviceId, String normPath, boolean isDir, long size, long mtimeSec) {
+        long exp = SystemClock.elapsedRealtime() + STAT_CACHE_TTL_MS;
+        synchronized (metaCache) {
+            metaCache.put(normPath, new CachedMeta(deviceId, isDir, size, mtimeSec, exp));
+        }
+    }
+
+    private void invalidateCachedMeta(String normPath) {
+        if (normPath == null) return;
+        synchronized (metaCache) {
+            metaCache.remove(normPath);
+            if (!"/".equals(normPath)) {
+                String prefix = normPath + "/";
+                metaCache.keySet().removeIf(k -> k.startsWith(prefix));
+            }
         }
     }
 
@@ -371,7 +449,14 @@ final class DfsBinderBridge {
             return;
         }
 
-        // 1. Refresh subdirectories via IDfsServiceImpl.D1 (FILEOP/listSubDirs) on non-root dirs.
+        // 1. Run FILEOP/listSubDirs (D1) and FILEOP/query2 (MediaStore.Files) concurrently to cut
+        //    cold directory-open latency nearly in half.
+        Future<Map<String, DfsFtpBridgeProtocol.DfsEntry>> filesFuture = READ_STREAM_POOL.submit(() -> {
+            Map<String, DfsFtpBridgeProtocol.DfsEntry> remoteFiles = new LinkedHashMap<>();
+            queryRemoteFilesIntoMap(client, norm, remoteFiles);
+            return remoteFiles;
+        });
+
         Set<String> loadedDirs = (Set<String>) idfsLoadedDirsField.get(null);
         if ("/".equals(norm)) {
             if (loadedDirs != null) {
@@ -393,6 +478,7 @@ final class DfsBinderBridge {
         if (dirNode == null && !"/".equals(norm)) {
             StructStat remoteDir = (StructStat) grpcStat.invoke(client, norm);
             if (remoteDir == null || !OsConstants.S_ISDIR(remoteDir.st_mode)) {
+                filesFuture.cancel(true);
                 reply.writeNoException();
                 reply.writeInt(DfsFtpBridgeProtocol.STATUS_NOT_FOUND);
                 return;
@@ -421,10 +507,18 @@ final class DfsBinderBridge {
             }
         }
 
-        // 3. Query MediaStore.Files on the remote phone via FILEOP/query2 (w6.c.v) to obtain
-        //    all regular files directly inside this directory.
+        // 3. Merge concurrent MediaStore.Files query2 results (preserving dirs from listSubDirs).
         try {
-            queryRemoteFilesIntoMap(client, norm, merged);
+            Map<String, DfsFtpBridgeProtocol.DfsEntry> remoteFiles = filesFuture.get();
+            if (remoteFiles != null) {
+                for (Map.Entry<String, DfsFtpBridgeProtocol.DfsEntry> item : remoteFiles.entrySet()) {
+                    DfsFtpBridgeProtocol.DfsEntry existing = merged.get(item.getKey());
+                    if (existing != null && existing.isDir) {
+                        continue;
+                    }
+                    merged.put(item.getKey(), item.getValue());
+                }
+            }
         } catch (Throwable error) {
             Log.w(TAG, "DFS FTP bridge: MediaStore query2 failed for " + norm, error);
         }
@@ -433,6 +527,15 @@ final class DfsBinderBridge {
         Collections.sort(entries, Comparator
                 .comparing((DfsFtpBridgeProtocol.DfsEntry e) -> !e.isDir)
                 .thenComparing(e -> e.name, String.CASE_INSENSITIVE_ORDER));
+
+        String childPrefix = "/".equals(norm) ? "/" : (norm + "/");
+        long metaExp = SystemClock.elapsedRealtime() + STAT_CACHE_TTL_MS;
+        synchronized (metaCache) {
+            for (DfsFtpBridgeProtocol.DfsEntry e : entries) {
+                metaCache.put(childPrefix + e.name,
+                        new CachedMeta(deviceId, e.isDir, e.size, e.mtimeSec, metaExp));
+            }
+        }
 
         reply.writeNoException();
         reply.writeInt(DfsFtpBridgeProtocol.STATUS_OK);
@@ -570,6 +673,15 @@ final class DfsBinderBridge {
             reply.writeLong(System.currentTimeMillis() / 1000L);
             return;
         }
+        CachedMeta cached = getCachedMeta(deviceId, norm);
+        if (cached != null) {
+            reply.writeNoException();
+            reply.writeInt(DfsFtpBridgeProtocol.STATUS_OK);
+            reply.writeInt(cached.isDir ? 1 : 0);
+            reply.writeLong(cached.isDir ? 0L : Math.max(0L, cached.size));
+            reply.writeLong(cached.mtimeSec);
+            return;
+        }
         StructStat st = statRemote(deviceId, norm);
         if (st == null) {
             reply.writeNoException();
@@ -577,10 +689,12 @@ final class DfsBinderBridge {
             return;
         }
         boolean isDir = OsConstants.S_ISDIR(st.st_mode);
+        long size = isDir ? 0L : Math.max(0L, st.st_size);
+        putCachedMeta(deviceId, norm, isDir, size, st.st_mtime);
         reply.writeNoException();
         reply.writeInt(DfsFtpBridgeProtocol.STATUS_OK);
         reply.writeInt(isDir ? 1 : 0);
-        reply.writeLong(isDir ? 0L : Math.max(0L, st.st_size));
+        reply.writeLong(size);
         reply.writeLong(st.st_mtime);
     }
 
@@ -604,21 +718,38 @@ final class DfsBinderBridge {
             reply.writeInt(DfsFtpBridgeProtocol.STATUS_NOT_CONNECTED);
             return;
         }
-        StructStat st = statRemote(deviceId, norm);
-        if (st == null) {
-            reply.writeNoException();
-            reply.writeInt(DfsFtpBridgeProtocol.STATUS_NOT_FOUND);
-            return;
+        long resolvedSize = -1L;
+        CachedMeta cached = getCachedMeta(deviceId, norm);
+        if (cached != null) {
+            if (cached.isDir) {
+                reply.writeNoException();
+                reply.writeInt(DfsFtpBridgeProtocol.STATUS_IS_DIR);
+                return;
+            }
+            if (cached.size > 0L) {
+                resolvedSize = cached.size;
+            }
         }
-        if (OsConstants.S_ISDIR(st.st_mode)) {
-            reply.writeNoException();
-            reply.writeInt(DfsFtpBridgeProtocol.STATUS_IS_DIR);
-            return;
+        if (resolvedSize < 0L) {
+            StructStat st = statRemote(deviceId, norm);
+            if (st == null) {
+                reply.writeNoException();
+                reply.writeInt(DfsFtpBridgeProtocol.STATUS_NOT_FOUND);
+                return;
+            }
+            if (OsConstants.S_ISDIR(st.st_mode)) {
+                reply.writeNoException();
+                reply.writeInt(DfsFtpBridgeProtocol.STATUS_IS_DIR);
+                return;
+            }
+            resolvedSize = Math.max(0L, st.st_size);
+            putCachedMeta(deviceId, norm, false, resolvedSize, st.st_mtime);
         }
-        final long fileSize = Math.max(0L, st.st_size);
+        final long fileSize = resolvedSize;
         final long startPos = Math.max(0L, offset);
         final int fd = (Integer) grpcOpen.invoke(client, norm, OsConstants.O_RDONLY, 0666);
         if (fd < 0) {
+            invalidateCachedMeta(norm);
             reply.writeNoException();
             reply.writeInt(fd);
             return;
@@ -629,25 +760,64 @@ final class DfsBinderBridge {
         ParcelFileDescriptor writeEnd = pipe[1];
 
         READ_STREAM_POOL.execute(() -> {
+            Future<ReadChunk> nextFuture = null;
             try (OutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(writeEnd)) {
-                if (startPos < fileSize) {
-                    byte[] buf = new byte[READ_CHUNK_SIZE];
-                    long pos = startPos;
-                    while (pos < fileSize) {
+                long remaining = fileSize - startPos;
+                if (remaining > 0L) {
+                    if (remaining <= READ_CHUNK_SIZE) {
+                        // Single-chunk fast path (thumbnails, photos, docs): exact-sized buffer.
                         touchDfsActivity();
-                        int want = (int) Math.min(buf.length, fileSize - pos);
-                        int n = (Integer) grpcRead.invoke(client, fd, buf, want, pos);
-                        if (n <= 0) {
-                            break;
+                        byte[] buf = new byte[(int) remaining];
+                        long pos = startPos;
+                        while (pos < fileSize) {
+                            int want = (int) (fileSize - pos);
+                            int n = (Integer) grpcRead.invoke(client, fd, buf, want, pos);
+                            if (n <= 0) {
+                                break;
+                            }
+                            out.write(buf, 0, n);
+                            pos += n;
                         }
-                        out.write(buf, 0, n);
-                        pos += n;
+                    } else {
+                        // 2-way read-ahead pipeline for multi-chunk files (large photos/videos):
+                        // overlaps StreamTransfer handshake latency of chunk N+1 with writing chunk N.
+                        long pos = startPos;
+                        int firstWant = (int) Math.min(READ_CHUNK_SIZE, fileSize - pos);
+                        Future<ReadChunk> currentFuture = submitReadChunk(client, fd, pos, firstWant);
+                        long nextPos = pos + firstWant;
+                        while (currentFuture != null) {
+                            if (nextPos < fileSize) {
+                                int nextWant = (int) Math.min(READ_CHUNK_SIZE, fileSize - nextPos);
+                                nextFuture = submitReadChunk(client, fd, nextPos, nextWant);
+                                nextPos += nextWant;
+                            } else {
+                                nextFuture = null;
+                            }
+                            ReadChunk chunk = currentFuture.get();
+                            if (chunk.error != null) {
+                                throw chunk.error;
+                            }
+                            if (chunk.length <= 0) {
+                                break;
+                            }
+                            touchDfsActivity();
+                            out.write(chunk.buf, 0, chunk.length);
+                            if (chunk.length < chunk.buf.length) {
+                                // Short read indicates EOF.
+                                break;
+                            }
+                            currentFuture = nextFuture;
+                            nextFuture = null;
+                        }
                     }
                     out.flush();
                 }
             } catch (Throwable error) {
                 Log.w(TAG, "DFS FTP read pipe error for " + norm, error);
             } finally {
+                if (nextFuture != null) {
+                    nextFuture.cancel(true);
+                }
                 try {
                     grpcClose.invoke(client, fd, norm);
                 } catch (Throwable ignored) {
@@ -715,6 +885,7 @@ final class DfsBinderBridge {
                 }
                 return DfsFtpBridgeProtocol.STATUS_OK;
             } finally {
+                invalidateCachedMeta(norm);
                 try {
                     grpcClose.invoke(client, fd, norm);
                 } catch (Throwable ignored) {
@@ -741,7 +912,20 @@ final class DfsBinderBridge {
             return DfsFtpBridgeProtocol.STATUS_NOT_CONNECTED;
         }
         int rc = (Integer) grpcMkdir.invoke(client, norm, 0755, deviceId);
+        invalidateCachedMeta(norm);
         return rc >= 0 ? DfsFtpBridgeProtocol.STATUS_OK : rc;
+    }
+
+    private Future<ReadChunk> submitReadChunk(Object client, int fd, long pos, int want) {
+        return READ_STREAM_POOL.submit(() -> {
+            byte[] buf = new byte[want];
+            try {
+                int n = (Integer) grpcRead.invoke(client, fd, buf, want, pos);
+                return new ReadChunk(buf, n, null);
+            } catch (Throwable error) {
+                return new ReadChunk(buf, -1, error);
+            }
+        });
     }
 
     private int handleSimplePathRpc(String relPath, Method rpc) throws Exception {
@@ -759,6 +943,7 @@ final class DfsBinderBridge {
             return DfsFtpBridgeProtocol.STATUS_NOT_CONNECTED;
         }
         int rc = (Integer) rpc.invoke(client, norm);
+        invalidateCachedMeta(norm);
         return rc >= 0 ? DfsFtpBridgeProtocol.STATUS_OK : rc;
     }
 
@@ -778,6 +963,8 @@ final class DfsBinderBridge {
             return DfsFtpBridgeProtocol.STATUS_NOT_CONNECTED;
         }
         int rc = (Integer) grpcRename.invoke(client, oldNorm, newNorm, 0);
+        invalidateCachedMeta(oldNorm);
+        invalidateCachedMeta(newNorm);
         return rc >= 0 ? DfsFtpBridgeProtocol.STATUS_OK : rc;
     }
 }
